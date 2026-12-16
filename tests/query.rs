@@ -29,6 +29,28 @@ fn reach_from_roots() {
 }
 
 #[test]
+fn map_for_agents() {
+    let root = fixture("mini", "map");
+    carto(&root, &["index"]);
+    let full = carto(&root, &["map"]);
+    assert!(
+        full.contains("\n## src/\nsrc/lib.rs (19 lines, rust)\n  5 fn total\n"),
+        "{full}"
+    );
+    assert!(!full.contains(" t\n"), "tests are left out: {full}");
+    let scoped = carto(&root, &["map", "--scope", "app"]);
+    assert!(
+        scoped.contains("app/main.py") && !scoped.contains("src/lib.rs"),
+        "{scoped}"
+    );
+    let tiny = carto(&root, &["map", "--budget", "0"]);
+    assert!(
+        tiny.contains("folders only") && !tiny.contains("orphan"),
+        "{tiny}"
+    );
+}
+
+#[test]
 fn dead_leads_and_dupes() {
     let root = fixture("mini", "dead");
     carto(&root, &["index"]);

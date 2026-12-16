@@ -3,6 +3,7 @@
 mod db;
 mod index;
 mod lang;
+mod map;
 mod query;
 mod resolve;
 mod scan;
@@ -65,6 +66,18 @@ enum Cmd {
     Dead,
     /// Functions with the same body.
     Dupes,
+    /// A condensed text map for an agent's prompt: files, definitions with their line and comment.
+    Map {
+        /// Only paths under these folders or files (repeatable).
+        #[arg(long)]
+        scope: Vec<String>,
+        /// Include test code.
+        #[arg(long)]
+        tests: bool,
+        /// Size limit in KB: past it, only the most used definitions are kept.
+        #[arg(long, default_value_t = 60)]
+        budget: usize,
+    },
 }
 
 fn print_hits(hits: &[query::Hit]) {
@@ -174,6 +187,16 @@ fn main() -> anyhow::Result<()> {
                 hits.len()
             );
             print_hits(&hits);
+        }
+        Cmd::Map {
+            scope,
+            tests,
+            budget,
+        } => {
+            print!(
+                "{}",
+                map::render(&db::open_existing(&root)?, &root, &scope, tests, budget)?
+            );
         }
         Cmd::Dupes => {
             let groups = query::dupes(&db::open_existing(&root)?)?;

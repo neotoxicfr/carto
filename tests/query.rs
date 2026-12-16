@@ -51,6 +51,25 @@ fn map_for_agents() {
 }
 
 #[test]
+fn report_and_self_contained_html() {
+    let root = fixture("mini", "report");
+    carto(&root, &["index"]);
+    let report = carto(&root, &["report"]);
+    assert!(
+        report.contains("## Blocks") && report.contains("src/lib.rs → native/ffi.c (1 links)"),
+        "{report}"
+    );
+    assert!(!report.contains("bundle.min.js |"), "{report}");
+    let out = carto(&root, &["html"]);
+    let page = std::fs::read_to_string(out.trim()).unwrap();
+    assert!(page.contains("const D={\"blocks\":["));
+    // nothing loaded from elsewhere
+    assert!(
+        !page.contains("src=\"http") && !page.contains("href=\"http") && !page.contains("@import")
+    );
+}
+
+#[test]
 fn dead_leads_and_dupes() {
     let root = fixture("mini", "dead");
     carto(&root, &["index"]);

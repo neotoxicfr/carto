@@ -2,6 +2,7 @@
 
 mod community;
 mod db;
+mod html;
 mod index;
 mod lang;
 mod map;
@@ -82,6 +83,11 @@ enum Cmd {
     },
     /// The repository in one Markdown page: languages, blocks, links between them, pivots, cycles.
     Report,
+    /// A visual map in one self-contained page, written to .carto/map.html (or --out).
+    Html {
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 fn print_hits(hits: &[query::Hit]) {
@@ -203,6 +209,16 @@ fn main() -> anyhow::Result<()> {
             );
         }
         Cmd::Report => print!("{}", report::render(&db::open_existing(&root)?)?),
+        Cmd::Html { out } => {
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let page = html::render(&db::open_existing(&root)?, &name)?;
+            let out = out.unwrap_or_else(|| db::dir(&root).join("map.html"));
+            std::fs::write(&out, page)?;
+            println!("{}", out.display());
+        }
         Cmd::Dupes => {
             let groups = query::dupes(&db::open_existing(&root)?)?;
             println!("{} groups of identical functions", groups.len());

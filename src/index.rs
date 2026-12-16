@@ -94,20 +94,6 @@ fn crate_of(root: &Path, path: &str, seen: &mut HashMap<String, Option<String>>)
     None
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn cargo_name_prefers_lib() {
-        let toml = "[package]\nname = \"my-crate\"\n[lib]\nname = \"my_lib\"\n[dependencies]\nname = \"x\"\n";
-        assert_eq!(super::cargo_name(toml).as_deref(), Some("my_lib"));
-        assert_eq!(
-            super::cargo_name("[package]\nname = 'a-b'\n").as_deref(),
-            Some("a_b")
-        );
-        assert_eq!(super::cargo_name("[workspace]\nmembers = []\n"), None);
-    }
-}
-
 pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
     let mut db = crate::db::open(root)?;
     let known: HashMap<String, String> = db
@@ -243,4 +229,18 @@ pub fn summary(db: &Connection) -> anyhow::Result<Vec<(String, i64, i64, i64)>> 
     )?;
     let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cargo_name_prefers_lib() {
+        let toml = "[package]\nname = \"my-crate\"\n[lib]\nname = \"my_lib\"\n[dependencies]\nname = \"x\"\n";
+        assert_eq!(super::cargo_name(toml).as_deref(), Some("my_lib"));
+        assert_eq!(
+            super::cargo_name("[package]\nname = 'a-b'\n").as_deref(),
+            Some("a_b")
+        );
+        assert_eq!(super::cargo_name("[workspace]\nmembers = []\n"), None);
+    }
 }

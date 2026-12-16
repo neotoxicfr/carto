@@ -25,6 +25,8 @@ pub struct Sym {
     pub ffi: bool,
     /// Called by the language without its name being written: a Rust trait impl's method, an `override`.
     pub implicit: bool,
+    /// The type a method belongs to (`impl Foo`, `class Foo`, `Foo::bar`).
+    pub owner: Option<String>,
     /// Hash of the body without whitespace and without the name, for functions of 5 lines or more.
     pub body: Option<String>,
 }
@@ -35,6 +37,8 @@ pub struct Ref {
     /// call, method (through a value: `x.f()`), macro, class, type, implementation, send, interface
     pub kind: String,
     pub line: u32,
+    /// What a qualified call names before the function: `Foo` in `Foo::new()`, `ns` in `ns::f()`.
+    pub qual: Option<String>,
     /// Index in `Parsed::syms` of the innermost definition around it.
     pub src: Option<usize>,
 }
@@ -44,6 +48,33 @@ pub struct Parsed {
     pub syms: Vec<Sym>,
     pub refs: Vec<Ref>,
     pub errors: u32,
+    /// Rust: the crates its `use` and `extern crate` lines name (first path segment).
+    pub imports: Vec<String>,
+}
+
+/// First segments of a Rust file's `use` paths, the language's own (`std`, `crate`, `self`...) left out.
+fn rust_imports(src: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(src);
+    let mut out: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let l = l.strip_prefix("pub ").unwrap_or(l);
+            let rest = l
+                .strip_prefix("use ")
+                .or_else(|| l.strip_prefix("extern crate "))?;
+            let first = rest
+                .trim_start_matches("::")
+                .split([':', ';', ' ', '{'])
+                .next()?;
+            (!first.is_empty()
+                && !matches!(first, "std" | "core" | "alloc" | "crate" | "self" | "super"))
+            .then(|| first.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Why a file is listed without being parsed.
@@ -143,12 +174,14 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 test: lang == Lang::Rust && before(src, node, 80).contains("test]"),
                 ffi: lang == Lang::Rust && kind == "function" && is_rust_ffi(src, node),
                 implicit: is_implicit(lang, src, node),
+                owner: owner(src, node),
                 body,
             });
         } else {
             out.refs.push(Ref {
                 name: text,
                 kind: ref_kind(kind, node).to_owned(),
+                qual: qualifier(src, node),
                 line: node.start_position().row as u32 + 1,
                 src: None,
             });
@@ -158,6 +191,9 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
     }
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
+    if lang == Lang::Rust {
+        out.imports = rust_imports(src);
+    }
     Ok(out)
 }
 
@@ -204,6 +240,68 @@ fn ref_kind<'a>(kind: &'a str, node: Node) -> &'a str {
         }
         _ => kind,
     }
+}
+
+/// The last segment of a path, generics and references set aside: `&mut a::Foo<T>` -> `Foo`.
+fn last_segment(text: &str) -> Option<String> {
+    let t = text
+        .split('<')
+        .next()?
+        .trim_start_matches(['&', '*'])
+        .trim_start_matches("mut ")
+        .trim();
+    let s = t.rsplit("::").next()?.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+/// The type a definition sits in: Rust `impl`/`trait`, a class or struct body, or a C++ `Foo::bar` definition.
+fn owner(src: &[u8], node: Node) -> Option<String> {
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    if node.kind() == "function_definition" {
+        let mut d = node.child_by_field_name("declarator");
+        while let Some(n) = d {
+            if n.kind() == "qualified_identifier" {
+                return n
+                    .child_by_field_name("scope")
+                    .and_then(|s| last_segment(&text(s)));
+            }
+            d = n.child_by_field_name("declarator");
+        }
+    }
+    let mut n = node.parent();
+    for _ in 0..4 {
+        let p = n?;
+        let field = match p.kind() {
+            "impl_item" => "type",
+            "trait_item"
+            | "class_specifier"
+            | "struct_specifier"
+            | "class_definition"
+            | "class_declaration"
+            | "class"
+            | "interface_declaration"
+            | "struct_declaration" => "name",
+            _ => {
+                n = p.parent();
+                continue;
+            }
+        };
+        return p
+            .child_by_field_name(field)
+            .and_then(|t| last_segment(&text(t)));
+    }
+    None
+}
+
+/// `Foo` in `Foo::new()` (Rust) or `ns::f()` (C++).
+fn qualifier(src: &[u8], node: Node) -> Option<String> {
+    let f = node.child_by_field_name("function")?;
+    let path = match f.kind() {
+        "scoped_identifier" => f.child_by_field_name("path")?,
+        "qualified_identifier" => f.child_by_field_name("scope")?,
+        _ => return None,
+    };
+    last_segment(&String::from_utf8_lossy(&src[path.byte_range()]))
 }
 
 /// The definition's text up to its body.
@@ -383,6 +481,38 @@ mod tests {
         );
         let get = |n: &str| p.syms.iter().find(|s| s.name == n).unwrap().clone();
         assert!(get("f").implicit && !get("g").implicit);
+    }
+
+    #[test]
+    fn owners_and_qualifiers() {
+        let p = run(
+            Lang::Rust,
+            "impl<T> Foo<T> {\n    fn new() -> Self { Bar::new(); a::b::f(); g() }\n}\n",
+        );
+        assert_eq!(p.syms[0].owner.as_deref(), Some("Foo"));
+        let q: Vec<_> = p.refs.iter().map(|r| r.qual.as_deref()).collect();
+        assert_eq!(q, [Some("Bar"), Some("b"), None]);
+        let p = run(
+            Lang::Cpp,
+            "void A::run() { B::go(); }\nclass C { void m() {} };\n",
+        );
+        assert_eq!(
+            p.syms
+                .iter()
+                .map(|s| s.owner.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("A"), None, Some("C")]
+        );
+        let p = run(Lang::Python, "class K:\n    def m(self):\n        pass\n");
+        assert_eq!(
+            p.syms
+                .iter()
+                .find(|s| s.name == "m")
+                .unwrap()
+                .owner
+                .as_deref(),
+            Some("K")
+        );
     }
 
     #[test]

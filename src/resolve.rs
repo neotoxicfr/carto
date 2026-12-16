@@ -166,6 +166,31 @@ pub const COMMON: &[&str] = &[
     "with_capacity",
     "write",
     "zip",
+    "back",
+    "erase",
+    "front",
+    "emplace",
+    "pop_front",
+    "push_front",
+    // library calls by path (`fs::metadata`, `mem::zeroed`) and Python builtins and string methods
+    "canonicalize",
+    "concat",
+    "create_dir_all",
+    "dumps",
+    "elapsed",
+    "exists",
+    "loads",
+    "metadata",
+    "now",
+    "open",
+    "read_dir",
+    "read_to_string",
+    "round",
+    "sleep",
+    "sorted",
+    "spawn",
+    "strip",
+    "zeroed",
 ];
 
 struct Def {
@@ -176,6 +201,34 @@ struct Def {
     kind: String,
     ffi: bool,
     test: bool,
+    owner: Option<String>,
+    /// File name without extension.
+    stem: String,
+    /// Rust: the crate it is in (the folder holding `src/`, `-` as `_`).
+    krate: Option<String>,
+}
+
+/// The Rust crate a path is in: the folder that holds its `src/`.
+fn crate_of(path: &str) -> Option<String> {
+    let at = path
+        .find("/src/")
+        .or_else(|| path.starts_with("src/").then_some(0))?;
+    let dir = &path[..at];
+    Some(dir.rsplit('/').next().unwrap_or("").replace('-', "_"))
+}
+
+/// The Rust module names a definition can be reached by: its file's stem, and its folder for mod.rs/lib.rs.
+fn module_of(d: &Def) -> impl Iterator<Item = &str> {
+    let stem = d.stem.as_str();
+    let dir = d.dir.rsplit('/').next().unwrap_or("");
+    let crate_dir = d
+        .dir
+        .strip_suffix("/src")
+        .and_then(|c| c.rsplit('/').next())
+        .unwrap_or("");
+    [stem, dir, crate_dir, "crate", "super", "self"]
+        .into_iter()
+        .filter(|m| !m.is_empty())
 }
 
 fn family(lang: &str) -> &'static str {
@@ -210,7 +263,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
     let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
     {
         let mut q = tx.prepare(
-            "select s.id, s.file, s.name, s.kind, s.ffi, f.path, f.lang, s.test or f.test from symbols s \
+            "select s.id, s.file, s.name, s.kind, s.ffi, f.path, f.lang, s.test or f.test, s.owner from symbols s \
              join files f on f.id = s.file",
         )?;
         let mut rows = q.query([])?;
@@ -223,6 +276,14 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
                 kind: r.get(3)?,
                 ffi: r.get(4)?,
                 test: r.get(7)?,
+                owner: r.get(8)?,
+                stem: path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|f| f.split('.').next())
+                    .unwrap_or("")
+                    .replace('-', "_"),
+                krate: (lang == "rust").then(|| crate_of(&path)).flatten(),
                 dir: parent(&path),
                 family: family(&lang),
             };
@@ -232,7 +293,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
     let mut ins =
         tx.prepare("insert into edges(src, src_file, dst, kind, conf) values (?1,?2,?3,?4,?5)")?;
     let mut q = tx.prepare(
-        "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0) from refs r \
+        "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0), r.qual, s.owner, f.imports from refs r \
          join files f on f.id = r.file left join symbols s on s.id = r.src",
     )?;
     let mut rows = q.query([])?;
@@ -249,6 +310,50 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             .iter()
             .filter(|d| d.family == fam && targets(&kind, &d.kind) && (in_test || !d.test))
             .collect();
+        // Rust: another crate only if this file imports it
+        let same: Vec<&Def> = if fam == "rust" {
+            let own = crate_of(&path);
+            let imports: Option<String> = r.get(9)?;
+            let imports = imports.unwrap_or_default();
+            same.into_iter()
+                .filter(|d| {
+                    d.krate.is_none()
+                        || d.krate == own
+                        || imports.split(' ').any(|i| Some(i) == d.krate.as_deref())
+                })
+                .collect()
+        } else {
+            same
+        };
+        // `Foo::new()`: the `new` of type Foo; with no type of that name, a free function (`module::f()`)
+        let mut qual: Option<String> = r.get(7)?;
+        if qual.as_deref() == Some("Self") {
+            qual = r.get(8)?;
+        }
+        if let Some(q) = &qual {
+            let owned: Vec<&Def> = same
+                .iter()
+                .copied()
+                .filter(|d| d.owner.as_deref() == Some(q.as_str()))
+                .collect();
+            if !owned.is_empty() {
+                if owned.len() <= FAN {
+                    for d in owned.into_iter().filter(|d| Some(d.id) != src) {
+                        ins.execute(params![src, file, d.id, kind, "type"])?;
+                    }
+                }
+                continue;
+            }
+        }
+        let same: Vec<&Def> = match &qual {
+            // Rust `module::f()`: a function of a file or folder of that name, else a library's (`fs::`, `mem::`)
+            Some(q) if fam == "rust" => same
+                .into_iter()
+                .filter(|d| d.owner.is_none() && module_of(d).any(|m| m == q))
+                .collect(),
+            Some(_) => same.into_iter().filter(|d| d.owner.is_none()).collect(),
+            None => same,
+        };
         if same.is_empty() && kind == "call" {
             let foreign =
                 fam == "rust" && defs.iter().any(|d| d.file == file && d.kind == "foreign");
@@ -283,7 +388,15 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             }
             (same.into_iter().filter(|d| d.dir == dir).collect(), "dir")
         } else if same.len() == 1 {
-            (same, "unique")
+            // `x.f()` with one `f` elsewhere in the repository: as often a library method of the same name
+            (
+                same,
+                if kind == "method" {
+                    "ambiguous"
+                } else {
+                    "unique"
+                },
+            )
         } else if !same.is_empty() && same.len() <= FAN && kind != "method" {
             (same, "ambiguous")
         } else {

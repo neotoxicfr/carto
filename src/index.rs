@@ -103,27 +103,46 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
             + usize::from(!job.src.ends_with(b"\n"))) as i64;
         let bytes = job.src.len() as i64;
         tx.execute(
-            "insert into files(path, lang, hash, bytes, lines, test, errors, skipped) values (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![job.path, job.lang.name(), job.hash, bytes, lines, scan::is_test_path(&job.path), p.errors, skip],
+            "insert into files(path, lang, hash, bytes, lines, test, errors, skipped, imports) \
+             values (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                job.path,
+                job.lang.name(),
+                job.hash,
+                bytes,
+                lines,
+                scan::is_test_path(&job.path),
+                p.errors,
+                skip,
+                p.imports.join(" ")
+            ],
         )?;
         let file = tx.last_insert_rowid();
         let mut ids = Vec::with_capacity(p.syms.len());
         {
             let mut ins = tx.prepare_cached(
-                "insert into symbols(file, name, kind, line, end_line, test, ffi, implicit, body) \
-                 values (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "insert into symbols(file, name, kind, line, end_line, test, ffi, implicit, owner, body) \
+                 values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             )?;
             for s in &p.syms {
                 ins.execute(params![
-                    file, s.name, s.kind, s.line, s.end_line, s.test, s.ffi, s.implicit, s.body
+                    file, s.name, s.kind, s.line, s.end_line, s.test, s.ffi, s.implicit, s.owner,
+                    s.body
                 ])?;
                 ids.push(tx.last_insert_rowid());
             }
             let mut ins = tx.prepare_cached(
-                "insert into refs(file, src, name, kind, line) values (?1,?2,?3,?4,?5)",
+                "insert into refs(file, src, name, kind, qual, line) values (?1,?2,?3,?4,?5,?6)",
             )?;
             for r in &p.refs {
-                ins.execute(params![file, r.src.map(|i| ids[i]), r.name, r.kind, r.line])?;
+                ins.execute(params![
+                    file,
+                    r.src.map(|i| ids[i]),
+                    r.name,
+                    r.kind,
+                    r.qual,
+                    r.line
+                ])?;
             }
         }
     }

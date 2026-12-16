@@ -1,10 +1,12 @@
 //! carto: an offline map of a code repository, for people and for AI agents.
 
+mod community;
 mod db;
 mod index;
 mod lang;
 mod map;
 mod query;
+mod report;
 mod resolve;
 mod scan;
 
@@ -78,6 +80,8 @@ enum Cmd {
         #[arg(long, default_value_t = 60)]
         budget: usize,
     },
+    /// The repository in one Markdown page: languages, blocks, links between them, pivots, cycles.
+    Report,
 }
 
 fn print_hits(hits: &[query::Hit]) {
@@ -198,6 +202,7 @@ fn main() -> anyhow::Result<()> {
                 map::render(&db::open_existing(&root)?, &root, &scope, tests, budget)?
             );
         }
+        Cmd::Report => print!("{}", report::render(&db::open_existing(&root)?)?),
         Cmd::Dupes => {
             let groups = query::dupes(&db::open_existing(&root)?)?;
             println!("{} groups of identical functions", groups.len());

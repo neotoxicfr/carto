@@ -1,0 +1,10 @@
+/target
+# carto's own output when run on itself
+/.carto/
+# working notes, plans and state files are never tracked
+/CLAUDE.md
+/PLAN.md
+/ETAT.md
+/.audit/
+/notes/
+.env

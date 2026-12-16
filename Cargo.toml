@@ -1,0 +1,36 @@
+[package]
+name = "carto"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Offline code map for any repository: symbols, call graph, impact, dead-code leads, agent-sized maps"
+license = "MIT"
+repository = "https://github.com/neotoxicfr/carto"
+readme = "README.md"
+keywords = ["code-map", "call-graph", "tree-sitter", "static-analysis", "llm"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1"
+blake3 = "1.8"
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+rayon = "1.12"
+rusqlite = { version = "0.44", features = ["bundled"] }
+streaming-iterator = "0.1"
+tree-sitter = "0.27"
+tree-sitter-bash = "0.25"
+tree-sitter-c = "0.24"
+tree-sitter-c-sharp = "0.25"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

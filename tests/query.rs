@@ -1,0 +1,46 @@
+mod common;
+use common::*;
+
+#[test]
+fn callers_callees_impact() {
+    let root = fixture("mini", "query");
+    carto(&root, &["index"]);
+    let callers = carto(&root, &["callers", "total"]);
+    assert!(callers.contains("src/lib.rs:9  twice  (file)"), "{callers}");
+    let callees = carto(&root, &["callees", "src/lib.rs:total"]);
+    assert!(callees.contains("native/ffi.c:3  add  (ffi)"), "{callees}");
+    // a change to add() reaches total(), twice() and the test that calls twice()
+    let impact = carto(&root, &["impact", "add"]);
+    assert!(impact.starts_with("3 symbols in"), "{impact}");
+}
+
+#[test]
+fn reach_from_roots() {
+    let root = fixture("mini", "reach");
+    carto(&root, &["index"]);
+    std::fs::write(
+        root.join("roots.txt"),
+        "# entry points\nmain  # python and go\nnope\n",
+    )
+    .unwrap();
+    let out = carto(&root, &["reach", "roots.txt", "--list"]);
+    assert!(out.starts_with("2 roots reach 4 symbols"), "{out}");
+    assert!(out.contains("app/main.py:5  run  (depth 1)"), "{out}");
+}
+
+#[test]
+fn dead_leads_and_dupes() {
+    let root = fixture("mini", "dead");
+    carto(&root, &["index"]);
+    let dead = carto(&root, &["dead"]);
+    // orphan() is a lead; by_name() is named in a string, start() is exported to callers outside the repo
+    assert!(dead.contains("app/main.py:9  orphan"), "{dead}");
+    assert!(dead.contains("native/ffi.c:7  unused_c"), "{dead}");
+    assert!(!dead.contains("by_name"), "{dead}");
+    let dupes = carto(&root, &["dupes"]);
+    assert!(dupes.starts_with("1 groups"), "{dupes}");
+    assert!(
+        dupes.contains("web/app.ts:5  helper") && dupes.contains("web/app.ts:12  helperCopy"),
+        "{dupes}"
+    );
+}

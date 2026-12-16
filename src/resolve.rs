@@ -1,0 +1,297 @@
+//! Links from references to definitions, by name, with how sure each one is.
+//!
+//! A reference names its target; carto does not type-check. Among the definitions of that name, in the same
+//! language family, it keeps: those of the same file (`file`), else of the same folder (`dir`), else the only one
+//! (`unique`), else up to [`FAN`] of them (`ambiguous`, every one linked), else none.
+//!
+//! Two kinds of reference say little and are held back:
+//! - a name of the standard libraries ([`COMMON`]: `unwrap`, `push_back`, `append`, `Ok`...) links only within
+//!   its file: elsewhere it is almost always the library's;
+//! - a call through a value (`x.f()`) never takes the `ambiguous` rung.
+//!
+//! Across languages carto links only what declares itself: a Rust call to a function its file declares in an
+//! `extern "C"` block goes to the C/C++ definitions of that name, and a C/C++ call with no C/C++ definition goes
+//! to a Rust `extern "C"`/`#[no_mangle]` function (`ffi`).
+
+use std::collections::HashMap;
+
+use rusqlite::{Transaction, params};
+
+pub const FAN: usize = 6;
+
+/// Standard-library names (Rust, C++, Python, JavaScript/TypeScript, Go, Java, C#) that a repository also defines
+/// often enough to drown the real links.
+pub const COMMON: &[&str] = &[
+    "Err",
+    "None",
+    "Ok",
+    "Some",
+    "abs",
+    "add",
+    "all",
+    "any",
+    "append",
+    "apply",
+    "as_bytes",
+    "as_mut",
+    "as_mut_ptr",
+    "as_ptr",
+    "as_ref",
+    "as_str",
+    "assert",
+    "at",
+    "begin",
+    "compare_exchange",
+    "display",
+    "exchange",
+    "fetch_add",
+    "fetch_sub",
+    "free",
+    "load",
+    "malloc",
+    "memcpy",
+    "memset",
+    "move",
+    "printf",
+    "store",
+    "strlen",
+    "swap",
+    "to_vec",
+    "bind",
+    "borrow",
+    "borrow_mut",
+    "c_str",
+    "call",
+    "catch",
+    "chain",
+    "clear",
+    "clone",
+    "cloned",
+    "close",
+    "collect",
+    "contains",
+    "copied",
+    "count",
+    "data",
+    "debug",
+    "default",
+    "delete",
+    "emplace_back",
+    "empty",
+    "end",
+    "entry",
+    "enumerate",
+    "eq",
+    "err",
+    "error",
+    "expect",
+    "extend",
+    "filter",
+    "filter_map",
+    "find",
+    "first",
+    "flat_map",
+    "fmt",
+    "forEach",
+    "for_each",
+    "format",
+    "from",
+    "get",
+    "get_mut",
+    "has",
+    "hash",
+    "includes",
+    "indexOf",
+    "info",
+    "insert",
+    "into",
+    "into_iter",
+    "is_empty",
+    "is_none",
+    "is_some",
+    "isinstance",
+    "items",
+    "iter",
+    "iter_mut",
+    "join",
+    "keys",
+    "last",
+    "len",
+    "length",
+    "lock",
+    "log",
+    "map",
+    "map_err",
+    "max",
+    "min",
+    "next",
+    "ok",
+    "parse",
+    "pop",
+    "print",
+    "println",
+    "push",
+    "push_back",
+    "push_str",
+    "range",
+    "read",
+    "remove",
+    "replace",
+    "reserve",
+    "resize",
+    "rev",
+    "set",
+    "size",
+    "skip",
+    "slice",
+    "sort",
+    "sort_by",
+    "split",
+    "starts_with",
+    "str",
+    "substr",
+    "sum",
+    "take",
+    "then",
+    "toString",
+    "to_owned",
+    "to_string",
+    "trim",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "unwrap_or_else",
+    "values",
+    "warn",
+    "with_capacity",
+    "write",
+    "zip",
+];
+
+struct Def {
+    id: i64,
+    file: i64,
+    dir: String,
+    family: &'static str,
+    kind: String,
+    ffi: bool,
+    test: bool,
+}
+
+fn family(lang: &str) -> &'static str {
+    match lang {
+        "c" | "cpp" => "c",
+        "javascript" | "typescript" | "tsx" => "js",
+        "rust" => "rust",
+        "go" => "go",
+        "python" => "python",
+        "java" => "java",
+        "csharp" => "csharp",
+        _ => "bash",
+    }
+}
+
+fn parent(path: &str) -> String {
+    path.rsplit_once('/')
+        .map_or(String::new(), |(d, _)| d.to_owned())
+}
+
+/// What a reference of this kind can point at.
+fn targets(ref_kind: &str, def_kind: &str) -> bool {
+    match ref_kind {
+        "macro" => def_kind == "macro",
+        "call" | "send" | "method" => matches!(def_kind, "function" | "method" | "class"),
+        _ => matches!(def_kind, "class" | "interface" | "type" | "module"),
+    }
+}
+
+pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
+    tx.execute("delete from edges", [])?;
+    let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
+    {
+        let mut q = tx.prepare(
+            "select s.id, s.file, s.name, s.kind, s.ffi, f.path, f.lang, s.test or f.test from symbols s \
+             join files f on f.id = s.file",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let path: String = r.get(5)?;
+            let lang: String = r.get(6)?;
+            let def = Def {
+                id: r.get(0)?,
+                file: r.get(1)?,
+                kind: r.get(3)?,
+                ffi: r.get(4)?,
+                test: r.get(7)?,
+                dir: parent(&path),
+                family: family(&lang),
+            };
+            by_name.entry(r.get(2)?).or_default().push(def);
+        }
+    }
+    let mut ins =
+        tx.prepare("insert into edges(src, src_file, dst, kind, conf) values (?1,?2,?3,?4,?5)")?;
+    let mut q = tx.prepare(
+        "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0) from refs r \
+         join files f on f.id = r.file left join symbols s on s.id = r.src",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let (src, file): (Option<i64>, i64) = (r.get(0)?, r.get(1)?);
+        let (name, kind): (String, String) = (r.get(2)?, r.get(3)?);
+        let Some(defs) = by_name.get(&name) else {
+            continue;
+        };
+        let (path, lang, in_test): (String, String, bool) = (r.get(4)?, r.get(5)?, r.get(6)?);
+        let (dir, fam) = (parent(&path), family(&lang));
+        // production code never calls into tests
+        let same: Vec<&Def> = defs
+            .iter()
+            .filter(|d| d.family == fam && targets(&kind, &d.kind) && (in_test || !d.test))
+            .collect();
+        if same.is_empty() && kind == "call" {
+            let foreign =
+                fam == "rust" && defs.iter().any(|d| d.file == file && d.kind == "foreign");
+            let ffi: Vec<&Def> = defs
+                .iter()
+                .filter(|d| d.kind == "function")
+                .filter(|d| {
+                    (foreign && d.family == "c") || (fam == "c" && d.family == "rust" && d.ffi)
+                })
+                .collect();
+            if !ffi.is_empty() && ffi.len() <= FAN {
+                for d in ffi {
+                    ins.execute(params![src, file, d.id, kind, "ffi"])?;
+                }
+            }
+            continue;
+        }
+        let common = name.len() < 3 || COMMON.contains(&name.as_str());
+        // a call through a value is only trusted when one definition can be meant
+        let most = if kind == "method" { 1 } else { FAN };
+        let in_dir = same.iter().filter(|d| d.dir == dir).count();
+        let (picked, conf): (Vec<&Def>, &str) = if same.iter().any(|d| d.file == file) {
+            (
+                same.into_iter().filter(|d| d.file == file).collect(),
+                "file",
+            )
+        } else if common {
+            continue;
+        } else if in_dir > 0 {
+            if in_dir > most {
+                continue;
+            }
+            (same.into_iter().filter(|d| d.dir == dir).collect(), "dir")
+        } else if same.len() == 1 {
+            (same, "unique")
+        } else if !same.is_empty() && same.len() <= FAN && kind != "method" {
+            (same, "ambiguous")
+        } else {
+            continue;
+        };
+        for d in picked.into_iter().filter(|d| Some(d.id) != src) {
+            ins.execute(params![src, file, d.id, kind, conf])?;
+        }
+    }
+    Ok(())
+}

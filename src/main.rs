@@ -1,0 +1,188 @@
+//! carto: an offline map of a code repository, for people and for AI agents.
+
+mod db;
+mod index;
+mod lang;
+mod query;
+mod resolve;
+mod scan;
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// The repository to map (default: the current folder).
+    #[arg(long, short = 'C', global = true, default_value = ".")]
+    root: PathBuf,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Read the repository (only what changed since the last run) into .carto/graph.db.
+    Index {
+        /// Paths to leave out, gitignore syntax (repeatable), e.g. --exclude third_party/
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
+    /// Who calls it: `name`, `path:name` or a file's path.
+    Callers {
+        target: String,
+        /// Also the `ambiguous` links (a name several definitions share).
+        #[arg(long)]
+        loose: bool,
+    },
+    /// What it calls.
+    Callees {
+        target: String,
+        #[arg(long)]
+        loose: bool,
+    },
+    /// What a change to it can reach: its callers, their callers, up to --depth.
+    Impact {
+        target: String,
+        #[arg(long, default_value_t = 3)]
+        depth: u32,
+        #[arg(long)]
+        loose: bool,
+    },
+    /// What runs from the roots a file lists (one `name` or `path:name` a line, `#` comments).
+    Reach {
+        roots: PathBuf,
+        #[arg(long, default_value_t = 12)]
+        depth: u32,
+        /// Every symbol reached, not only the count per file.
+        #[arg(long)]
+        list: bool,
+        #[arg(long)]
+        loose: bool,
+    },
+    /// Dead-code leads: nothing links to them and their name is written nowhere else. To verify, not to delete.
+    Dead,
+    /// Functions with the same body.
+    Dupes,
+}
+
+fn print_hits(hits: &[query::Hit]) {
+    for h in hits {
+        println!("{}:{}  {}  ({})", h.path, h.line, h.name, h.conf);
+    }
+}
+
+fn print_reached(
+    db: &rusqlite::Connection,
+    seen: &std::collections::HashMap<i64, u32>,
+    list: bool,
+) -> anyhow::Result<()> {
+    if list {
+        let mut v: Vec<_> = seen
+            .iter()
+            .map(|(&id, &d)| Ok((query::describe(db, id)?, d)))
+            .collect::<anyhow::Result<_>>()?;
+        v.sort();
+        for ((path, line, name), d) in v {
+            println!("{path}:{line}  {name}  (depth {d})");
+        }
+    } else {
+        for (path, n) in query::by_file(db, seen)? {
+            println!("{n:>6}  {path}");
+        }
+    }
+    Ok(())
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let root = cli.root.canonicalize()?;
+    match cli.cmd {
+        Cmd::Index { exclude } => {
+            let t = std::time::Instant::now();
+            let s = index::run(&root, &exclude)?;
+            println!(
+                "{} files ({} read, {} removed), {} definitions, {} links in {:.1} s",
+                s.files,
+                s.read,
+                s.removed,
+                s.symbols,
+                s.edges,
+                t.elapsed().as_secs_f64()
+            );
+            for (lang, files, lines, syms) in index::summary(&db::open_existing(&root)?)? {
+                println!("  {lang:<11} {files:>6} files {lines:>9} lines {syms:>7} definitions");
+            }
+        }
+        Cmd::Callers { target, loose } => print_hits(&query::neighbours(
+            &db::open_existing(&root)?,
+            &target,
+            true,
+            loose,
+        )?),
+        Cmd::Callees { target, loose } => print_hits(&query::neighbours(
+            &db::open_existing(&root)?,
+            &target,
+            false,
+            loose,
+        )?),
+        Cmd::Impact {
+            target,
+            depth,
+            loose,
+        } => {
+            let db = db::open_existing(&root)?;
+            let start = query::resolve_target(&db, &target)?;
+            let seen = query::walk(&db, &start, false, depth, loose)?;
+            println!(
+                "{} symbols in {} files can be affected (depth {depth})",
+                seen.len() - start.len(),
+                query::by_file(&db, &seen)?.len()
+            );
+            print_reached(&db, &seen, true)?;
+        }
+        Cmd::Reach {
+            roots,
+            depth,
+            list,
+            loose,
+        } => {
+            let db = db::open_existing(&root)?;
+            // a relative path: from the current folder, else from the repository
+            let roots = if roots.exists() {
+                roots
+            } else {
+                root.join(roots)
+            };
+            let (start, missing) = query::roots(&db, &std::fs::read_to_string(&roots)?)?;
+            for m in &missing {
+                eprintln!("root not found: {m}");
+            }
+            let seen = query::walk(&db, &start, true, depth, loose)?;
+            println!(
+                "{} roots reach {} symbols (depth {depth})",
+                start.len(),
+                seen.len()
+            );
+            print_reached(&db, &seen, list)?;
+        }
+        Cmd::Dead => {
+            let hits = query::dead(&db::open_existing(&root)?, &root)?;
+            println!(
+                "{} dead-code leads (to verify: reflection, callbacks, exports, macros can hide a use)",
+                hits.len()
+            );
+            print_hits(&hits);
+        }
+        Cmd::Dupes => {
+            let groups = query::dupes(&db::open_existing(&root)?)?;
+            println!("{} groups of identical functions", groups.len());
+            for g in groups {
+                println!();
+                print_hits(&g);
+            }
+        }
+    }
+    Ok(())
+}

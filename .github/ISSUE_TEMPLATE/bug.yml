@@ -1,0 +1,25 @@
+name: Bug
+description: Un lien faux ou manquant, un plantage, une sortie inattendue
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`carto --version` et ta plateforme"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Ce qui se passe
+      description: La commande lancée, ce qu'elle a donné, ce que tu attendais.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Pour reproduire
+      description: Un dépôt public, ou quelques lignes de code qui suffisent. Rien de privé.
+    validations:
+      required: true

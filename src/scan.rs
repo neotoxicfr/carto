@@ -52,9 +52,23 @@ pub struct Parsed {
     pub imports: Vec<String>,
 }
 
-/// First segments of a Rust file's `use` paths, the language's own (`std`, `crate`, `self`...) left out.
+/// The crates a Rust file can name: first segments of its `use` lines and of any `a::b` path, the language's
+/// own (`std`, `crate`, `self`...) left out.
 fn rust_imports(src: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(src);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let heads = text.match_indices("::").filter_map(|(at, _)| {
+        let before = &text[..at];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !word(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let head = &before[start..];
+        let lone = !before[..start].ends_with(':');
+        (lone && head.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+            .then(|| head.to_owned())
+    });
     let mut out: Vec<String> = text
         .lines()
         .filter_map(|l| {
@@ -67,9 +81,14 @@ fn rust_imports(src: &[u8]) -> Vec<String> {
                 .trim_start_matches("::")
                 .split([':', ';', ' ', '{'])
                 .next()?;
-            (!first.is_empty()
-                && !matches!(first, "std" | "core" | "alloc" | "crate" | "self" | "super"))
-            .then(|| first.to_owned())
+            (!first.is_empty()).then(|| first.to_owned())
+        })
+        .chain(heads)
+        .filter(|h| {
+            !matches!(
+                h.as_str(),
+                "std" | "core" | "alloc" | "crate" | "self" | "super"
+            )
         })
         .collect();
     out.sort();
@@ -408,6 +427,12 @@ pub fn rel(root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_imports_are_path_heads() {
+        let src = "use alpha::x;\nextern crate beta;\nfn f() { gamma::m::g(); Vec::new(); std::mem::take(&mut 1); }\n// é→::z\n";
+        assert_eq!(rust_imports(src.as_bytes()), ["alpha", "beta", "gamma"]);
+    }
 
     fn run(lang: Lang, src: &str) -> Parsed {
         parse(

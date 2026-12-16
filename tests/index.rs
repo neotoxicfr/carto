@@ -68,3 +68,22 @@ fn reindex_reads_only_what_changed() {
     );
     assert_eq!(to_greet, 0);
 }
+
+#[test]
+fn another_crate_only_when_named() {
+    let root = fixture("crates", "links");
+    carto(&root, &["index"]);
+    let c = db(&root);
+    let link = |from: &str| -> String {
+        c.query_row(
+            "select e.conf from edges e join symbols a on a.id = e.src join symbols b on b.id = e.dst \
+             where a.name = ?1 and b.name = 'shared_thing'",
+            [from],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "none".into())
+    };
+    assert_eq!(link("caller_b"), "unique"); // `use alpha_core::...`: the package name, not the folder `a`
+    assert_eq!(link("caller_c"), "none"); // never names alpha_core
+    assert_eq!(link("caller_d"), "unique"); // `alpha_core::shared_thing()` with no `use`
+}

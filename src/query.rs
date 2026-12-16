@@ -174,7 +174,10 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
     let cands: Vec<(String, i64, String, i64)> = q
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
-    let cands: Vec<_> = cands.into_iter().filter(|c| plausible(&c.2)).collect();
+    let cands: Vec<_> = cands
+        .into_iter()
+        .filter(|c| plausible(&c.2) && !(is_js(&c.0) && handler(&c.2)))
+        .collect();
     let names: HashSet<&str> = cands.iter().map(|c| c.2.as_str()).collect();
     // how many times each candidate name is written anywhere in the repository
     let exclude = crate::index::excludes(db)?;
@@ -217,6 +220,17 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
 }
 
 /// Names a tool calls by convention, or that a language calls without naming them.
+fn is_js(path: &str) -> bool {
+    [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"]
+        .iter()
+        .any(|e| path.ends_with(e))
+}
+
+/// JavaScript event handlers the browser calls: onclick, onmessage...
+fn handler(name: &str) -> bool {
+    name.len() > 3 && name.starts_with("on") && name[2..].chars().all(|c| c.is_ascii_lowercase())
+}
+
 fn plausible(name: &str) -> bool {
     let entry = matches!(
         name,
@@ -226,13 +240,6 @@ fn plausible(name: &str) -> bool {
             | "Len" | "Less" | "Swap" | "Format" | "MarshalJSON" | "UnmarshalJSON" | "MarshalYAML"
             | "UnmarshalYAML" | "MarshalText" | "UnmarshalText" | "Scan" | "Value"
     );
-    // JavaScript event handlers the browser calls: onclick, onmessage...
-    let handler = name.len() > 3
-        && name.starts_with("on")
-        && name[2..].chars().all(|c| c.is_ascii_lowercase());
-    if handler {
-        return false;
-    }
     let special = name.to_ascii_lowercase().starts_with("test")
         || name.starts_with("__")
         || name.starts_with('~')

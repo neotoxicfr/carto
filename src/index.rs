@@ -50,6 +50,64 @@ pub fn walk(root: &Path, exclude: &[String]) -> anyhow::Result<Vec<(String, Lang
     Ok(out)
 }
 
+/// The name a Cargo.toml gives its crate in `use` paths: `[lib] name`, else `[package] name`, `-` as `_`.
+fn cargo_name(toml: &str) -> Option<String> {
+    let (mut section, mut package, mut lib) = ("", None, None);
+    for l in toml.lines().map(str::trim) {
+        if l.starts_with('[') {
+            section = l;
+        } else if let Some(v) = l
+            .strip_prefix("name")
+            .map(str::trim_start)
+            .and_then(|v| v.strip_prefix('='))
+        {
+            let v = Some(v.trim().trim_matches(['"', '\'']).replace('-', "_"));
+            match section {
+                "[package]" => package = v,
+                "[lib]" => lib = v,
+                _ => {}
+            }
+        }
+    }
+    lib.or(package)
+}
+
+/// The Rust crate a file is in, as `name@folder`: the nearest Cargo.toml above it that has a package.
+fn crate_of(root: &Path, path: &str, seen: &mut HashMap<String, Option<String>>) -> Option<String> {
+    let mut dir = path;
+    while let Some((d, _)) = dir
+        .rsplit_once('/')
+        .or_else(|| (!dir.is_empty()).then_some(("", "")))
+    {
+        dir = d;
+        let found = seen
+            .entry(dir.to_owned())
+            .or_insert_with(|| {
+                let toml = std::fs::read_to_string(root.join(dir).join("Cargo.toml")).ok()?;
+                cargo_name(&toml).map(|n| format!("{n}@{dir}"))
+            })
+            .clone();
+        if found.is_some() || dir.is_empty() {
+            return found;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cargo_name_prefers_lib() {
+        let toml = "[package]\nname = \"my-crate\"\n[lib]\nname = \"my_lib\"\n[dependencies]\nname = \"x\"\n";
+        assert_eq!(super::cargo_name(toml).as_deref(), Some("my_lib"));
+        assert_eq!(
+            super::cargo_name("[package]\nname = 'a-b'\n").as_deref(),
+            Some("a_b")
+        );
+        assert_eq!(super::cargo_name("[workspace]\nmembers = []\n"), None);
+    }
+}
+
 pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
     let mut db = crate::db::open(root)?;
     let known: HashMap<String, String> = db
@@ -93,6 +151,7 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
             })
             .collect();
 
+    let mut crates = HashMap::new();
     let tx = db.transaction()?;
     for p in &gone {
         tx.execute("delete from files where path = ?1", [p])?;
@@ -103,8 +162,8 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
             + usize::from(!job.src.ends_with(b"\n"))) as i64;
         let bytes = job.src.len() as i64;
         tx.execute(
-            "insert into files(path, lang, hash, bytes, lines, test, errors, skipped, imports) \
-             values (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "insert into files(path, lang, hash, bytes, lines, test, errors, skipped, imports, krate) \
+             values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 job.path,
                 job.lang.name(),
@@ -114,7 +173,8 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
                 scan::is_test_path(&job.path),
                 p.errors,
                 skip,
-                p.imports.join(" ")
+                p.imports.join(" "),
+                (job.lang == Lang::Rust).then(|| crate_of(root, &job.path, &mut crates)).flatten()
             ],
         )?;
         let file = tx.last_insert_rowid();

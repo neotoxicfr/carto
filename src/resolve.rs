@@ -204,29 +204,23 @@ struct Def {
     owner: Option<String>,
     /// File name without extension.
     stem: String,
-    /// Rust: the crate it is in (the folder holding `src/`, `-` as `_`).
+    /// Rust: the crate it is in, `name@folder` (from its Cargo.toml).
     krate: Option<String>,
 }
 
-/// The Rust crate a path is in: the folder that holds its `src/`.
-fn crate_of(path: &str) -> Option<String> {
-    let at = path
-        .find("/src/")
-        .or_else(|| path.starts_with("src/").then_some(0))?;
-    let dir = &path[..at];
-    Some(dir.rsplit('/').next().unwrap_or("").replace('-', "_"))
+/// A crate's name in `use` paths, from `name@folder`.
+fn crate_name(krate: &str) -> &str {
+    krate.split('@').next().unwrap_or(krate)
 }
 
 /// The Rust module names a definition can be reached by: its file's stem, and its folder for mod.rs/lib.rs.
 fn module_of(d: &Def) -> impl Iterator<Item = &str> {
     let stem = d.stem.as_str();
     let dir = d.dir.rsplit('/').next().unwrap_or("");
-    let crate_dir = d
-        .dir
-        .strip_suffix("/src")
-        .and_then(|c| c.rsplit('/').next())
-        .unwrap_or("");
-    [stem, dir, crate_dir, "crate", "super", "self"]
+    // `other_crate::f()` for what sits at the top of its `src/`
+    let at_top = d.dir == "src" || d.dir.ends_with("/src");
+    let krate = d.krate.as_deref().filter(|_| at_top).map_or("", crate_name);
+    [stem, dir, krate, "crate", "super", "self"]
         .into_iter()
         .filter(|m| !m.is_empty())
 }
@@ -263,7 +257,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
     let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
     {
         let mut q = tx.prepare(
-            "select s.id, s.file, s.name, s.kind, s.ffi, f.path, f.lang, s.test or f.test, s.owner from symbols s \
+            "select s.id, s.file, s.name, s.kind, s.ffi, f.path, f.lang, s.test or f.test, s.owner, f.krate from symbols s \
              join files f on f.id = s.file",
         )?;
         let mut rows = q.query([])?;
@@ -283,7 +277,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
                     .and_then(|f| f.split('.').next())
                     .unwrap_or("")
                     .replace('-', "_"),
-                krate: (lang == "rust").then(|| crate_of(&path)).flatten(),
+                krate: r.get(9)?,
                 dir: parent(&path),
                 family: family(&lang),
             };
@@ -293,7 +287,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
     let mut ins =
         tx.prepare("insert into edges(src, src_file, dst, kind, conf) values (?1,?2,?3,?4,?5)")?;
     let mut q = tx.prepare(
-        "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0), r.qual, s.owner, f.imports from refs r \
+        "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0), r.qual, s.owner, f.imports, f.krate from refs r \
          join files f on f.id = r.file left join symbols s on s.id = r.src",
     )?;
     let mut rows = q.query([])?;
@@ -312,14 +306,15 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             .collect();
         // Rust: another crate only if this file imports it
         let same: Vec<&Def> = if fam == "rust" {
-            let own = crate_of(&path);
+            let own: Option<String> = r.get(10)?;
             let imports: Option<String> = r.get(9)?;
             let imports = imports.unwrap_or_default();
             same.into_iter()
-                .filter(|d| {
-                    d.krate.is_none()
-                        || d.krate == own
-                        || imports.split(' ').any(|i| Some(i) == d.krate.as_deref())
+                .filter(|d| match &d.krate {
+                    None => true,
+                    Some(k) => {
+                        Some(k) == own.as_ref() || imports.split(' ').any(|i| i == crate_name(k))
+                    }
                 })
                 .collect()
         } else {

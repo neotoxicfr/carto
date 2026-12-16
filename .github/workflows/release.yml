@@ -1,6 +1,7 @@
 # Release : le push d'un tag vX.Y.Z construit l'exécutable sur trois runners natifs (Linux amd64 et arm64,
-# Windows x64) et crée la release GitHub avec les archives et SHA256SUMS. Corps vide : les notes, écrites à
-# la main, s'ajoutent ensuite avec `gh release edit`.
+# Windows x64) et crée la release GitHub avec les archives et SHA256SUMS. Exécutables statiques (musl sous
+# Linux, CRT statique sous Windows) : ils tournent sur toute version de la glibc et sans runtime à installer.
+# Corps vide : les notes, écrites à la main, s'ajoutent ensuite avec `gh release edit`.
 name: Release
 on:
   push:
@@ -12,22 +13,34 @@ jobs:
     strategy:
       matrix:
         include:
-          - { name: x86_64-linux, runner: ubuntu-24.04, exe: carto }
-          - { name: aarch64-linux, runner: ubuntu-24.04-arm, exe: carto }
-          - { name: x86_64-windows, runner: windows-2025, exe: carto.exe }
+          - { name: x86_64-linux, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, exe: carto }
+          - { name: aarch64-linux, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, exe: carto }
+          - { name: x86_64-windows, runner: windows-2025, target: x86_64-pc-windows-msvc, exe: carto.exe }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - run: cargo build --release --locked
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # le code C embarqué (SQLite, grammaires) se compile avec musl-gcc ; CRT statique pour Windows
+          export "CC_${TARGET//-/_}=musl-gcc" RUSTFLAGS="-C target-feature=+crt-static"
+          [[ "$TARGET" == *windows* ]] && unset "CC_${TARGET//-/_}"
+          cargo build --release --locked --target "$TARGET"
       - name: Archive
         shell: bash
         run: |
           out=carto-${GITHUB_REF_NAME#v}-${{ matrix.name }}
           mkdir -p "$out/skill" dist
-          cp "target/release/${{ matrix.exe }}" README.md LICENSE "$out/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" README.md LICENSE "$out/"
           cp skill/SKILL.md "$out/skill/"
           if [[ "${{ matrix.exe }}" == *.exe ]]; then
             7z a -tzip "dist/$out.zip" "$out" >/dev/null

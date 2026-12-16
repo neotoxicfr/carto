@@ -206,7 +206,7 @@ fn folders(files: &[File], depth: usize, top: usize) -> anyhow::Result<String> {
             .iter()
             .flat_map(|f| f.defs.iter().map(move |d| (*f, d)))
             .collect();
-        defs.sort_by(|a, b| b.1.callers.cmp(&a.1.callers));
+        defs.sort_by_key(|a| std::cmp::Reverse(a.1.callers));
         for (f, d) in defs.into_iter().take(top).filter(|(_, d)| d.callers > 0) {
             writeln!(
                 out,

@@ -172,7 +172,7 @@ pub fn render(db: &Connection) -> anyhow::Result<String> {
 
 fn largest(g: &community::Graph, b: &Block) -> String {
     let mut v: Vec<&(String, i64)> = b.files.iter().map(|f| &g.files[f]).collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.sort_by_key(|a| std::cmp::Reverse(a.1));
     v.iter()
         .take(3)
         .map(|(p, _)| p.rsplit('/').next().unwrap_or(p).to_owned())

@@ -119,6 +119,13 @@ fn print_reached(
 }
 
 fn main() -> anyhow::Result<()> {
+    // output cut short by its reader (`| head`): stop quietly
+    std::panic::set_hook(Box::new(|info| {
+        if info.to_string().contains("failed printing to stdout") {
+            std::process::exit(0);
+        }
+        eprintln!("{info}");
+    }));
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
     match cli.cmd {

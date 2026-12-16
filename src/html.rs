@@ -128,7 +128,7 @@ pub fn render(db: &Connection, title: &str) -> anyhow::Result<String> {
     }
     let mut edges: Vec<(usize, usize, f64)> =
         between.into_iter().map(|((a, b), w)| (a, b, w)).collect();
-    edges.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+    edges.sort_by_key(|x| (x.0, x.1));
     let lmax = blocks.iter().map(|b| b.lines).max().unwrap_or(1) as f64;
     let radius: Vec<f64> = blocks
         .iter()
@@ -164,7 +164,7 @@ pub fn render(db: &Connection, title: &str) -> anyhow::Result<String> {
                     .map(move |(n, l, c)| (n.clone(), gf[f].0.as_str(), *l, *c))
             })
             .collect();
-        defs.sort_by(|x, y| y.3.cmp(&x.3));
+        defs.sort_by_key(|x| std::cmp::Reverse(x.3));
         let fl: Vec<String> = files
             .iter()
             .map(|f| format!("[{},{}]", esc(&g.files[f].0), g.files[f].1))

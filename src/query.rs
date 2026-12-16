@@ -221,7 +221,18 @@ fn plausible(name: &str) -> bool {
     let entry = matches!(
         name,
         "main" | "init" | "setup" | "new" | "default" | "drop" | "fmt" | "from" | "into" | "deref"
+            // Go methods the standard library calls through an interface
+            | "Error" | "String" | "Unwrap" | "Is" | "As" | "ServeHTTP" | "Read" | "Write" | "Close"
+            | "Len" | "Less" | "Swap" | "Format" | "MarshalJSON" | "UnmarshalJSON" | "MarshalYAML"
+            | "UnmarshalYAML" | "MarshalText" | "UnmarshalText" | "Scan" | "Value"
     );
+    // JavaScript event handlers the browser calls: onclick, onmessage...
+    let handler = name.len() > 3
+        && name.starts_with("on")
+        && name[2..].chars().all(|c| c.is_ascii_lowercase());
+    if handler {
+        return false;
+    }
     let special = name.to_ascii_lowercase().starts_with("test")
         || name.starts_with("__")
         || name.starts_with('~')

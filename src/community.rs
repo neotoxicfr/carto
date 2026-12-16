@@ -137,7 +137,7 @@ pub fn blocks(g: &Graph) -> Vec<Block> {
         .iter()
         .map(|(&(a, b), &w)| (at[&a], at[&b], w))
         .collect();
-    edges.sort_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)));
+    edges.sort_by_key(|x| (x.0, x.1));
     let comm = louvain(ids.len(), &edges);
     let mut by: HashMap<usize, Vec<i64>> = HashMap::new();
     for (i, &c) in comm.iter().enumerate() {

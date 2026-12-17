@@ -464,7 +464,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .into_par_iter()
         .map_init(Parser::new, |parser, job| {
             let skip = scan::skip_reason(&job.src);
-            let p = match skip {
+            let mut p = match skip {
                 Some(_) => Parsed::default(),
                 None => {
                     // `#ifdef __cplusplus` settled as the language's compiler does, then the macros read as blank
@@ -517,6 +517,9 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     }
                 }
             };
+            if skip.is_none() && c_like(&job.lang) {
+                p.aliases = crate::macros::aliases(&job.src);
+            }
             (job, skip, p)
         })
         .collect();
@@ -601,6 +604,11 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
             let mut ins = tx.prepare_cached("insert into abstracts(file, name) values (?1,?2)")?;
             for a in &p.abstracts {
                 ins.execute(params![file, a])?;
+            }
+            let mut ins =
+                tx.prepare_cached("insert into aliases(file, name, target) values (?1,?2,?3)")?;
+            for (n, t) in &p.aliases {
+                ins.execute(params![file, n, t])?;
             }
         }
     }

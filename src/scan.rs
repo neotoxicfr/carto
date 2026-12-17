@@ -66,6 +66,8 @@ pub struct Parsed {
     /// Methods an interface, a trait or a base class declares (`virtual`, `abstract`): an implementation of
     /// one is called through it.
     pub abstracts: Vec<String>,
+    /// C/C++ `#define name target`: calls to `name` go to `target` when nothing else is named so.
+    pub aliases: Vec<(String, String)>,
 }
 
 /// Code that cannot run, read from the syntax alone: the body of `if (0)`, `if false`, `#if 0`, and statements

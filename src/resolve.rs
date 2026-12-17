@@ -573,6 +573,23 @@ pub fn rebuild(
          join files f on f.id = r.file left join symbols s on s.id = r.src",
     )?;
     let modules = Modules::load(tx, go_mods, js)?;
+    // C/C++ `#define name target`; a name given two targets stands for neither
+    let mut aliases: HashMap<String, Option<String>> = HashMap::new();
+    {
+        let mut q = tx.prepare("select distinct name, target from aliases")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let (n, t): (String, String) = (r.get(0)?, r.get(1)?);
+            aliases
+                .entry(n)
+                .and_modify(|o| {
+                    if o.as_ref() != Some(&t) {
+                        *o = None
+                    }
+                })
+                .or_insert(Some(t));
+        }
+    }
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let (src, file): (Option<i64>, i64) = (r.get(0)?, r.get(1)?);
@@ -643,8 +660,28 @@ pub fn rebuild(
                 }
             }
         }
-        let Some(defs) = by_name.get(&name) else {
-            continue;
+        let defs = match by_name.get(&name) {
+            Some(d) => d,
+            // a C/C++ name nothing defines, standing for one that is defined (a few hops at most)
+            None => {
+                let lang: String = r.get(5)?;
+                let mut hop = aliases.get(&name).cloned().flatten();
+                let mut found = None;
+                for _ in 0..4 {
+                    let Some(n) = hop.filter(|_| matches!(lang.as_str(), "c" | "cpp")) else {
+                        break;
+                    };
+                    if let Some(d) = by_name.get(&n) {
+                        found = Some(d);
+                        break;
+                    }
+                    hop = aliases.get(&n).cloned().flatten();
+                }
+                match found {
+                    Some(d) => d,
+                    None => continue,
+                }
+            }
         };
         let (path, lang, in_test): (String, String, bool) = (r.get(4)?, r.get(5)?, r.get(6)?);
         // a name in a string: the one function of that name, in any language (a mod naming a host function).

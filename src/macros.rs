@@ -218,6 +218,47 @@ const TYPEOF: &[&str] = &["__typeof__", "__typeof", "typeof"];
 /// `#if !defined(...)`) is true in C++ and false in C. Those groups' directives and the branch that compiler skips
 /// are blanked (lines kept), so a header's `extern "C" {`, opened and closed in two such groups, reads as one
 /// block. `None` when there is none, or one has an `#elif`.
+/// `#define name target`: a name standing for another (`#define vkCmdDraw rc_vkCmdDraw`, `#define f (g)`).
+pub fn aliases(src: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(src);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(r) = line.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let Some(r) = r.trim_start().strip_prefix("define") else {
+            continue;
+        };
+        let r = r.trim_start();
+        let name: String = r
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let rest = &r[name.len()..];
+        // `NAME(` is a macro with parameters
+        if name.is_empty() || !rest.starts_with([' ', '\t']) {
+            continue;
+        }
+        let body = rest
+            .split("//")
+            .next()
+            .unwrap_or("")
+            .split("/*")
+            .next()
+            .unwrap_or("")
+            .trim();
+        let body = body.trim_start_matches('(').trim_end_matches(')').trim();
+        if body != name
+            && !body.is_empty()
+            && !body.as_bytes()[0].is_ascii_digit()
+            && body.bytes().all(is_word)
+        {
+            out.push((name, body.to_owned()));
+        }
+    }
+    out
+}
+
 pub fn settle_language(src: &[u8], cpp: bool) -> Option<Vec<u8>> {
     // per open group: Some(is its current branch taken) for a `__cplusplus` group, None for any other
     let mut stack: Vec<Option<bool>> = Vec::new();
@@ -543,8 +584,9 @@ impl Expander {
                 Some((expansion, mut end)) => {
                     // `REAL(f);` whose expansion ends with its own `;` or `}`: the second `;` is an empty
                     // declaration the grammar refuses
+                    // (not after `= {...}`: an initializer needs its `;`)
                     let tail = expansion.trim_end();
-                    if tail.ends_with([';', '}']) {
+                    if tail.ends_with(';') || (tail.ends_with('}') && !initializer(tail)) {
                         let after =
                             text[end..].len() - text[end..].trim_start_matches([' ', '\t']).len();
                         if text[end + after..].starts_with(';') {
@@ -842,6 +884,26 @@ fn block_macros(text: &str) -> Option<String> {
         }
     }
     changed.then_some(out)
+}
+
+/// Whether the `}` that ends `text` closes an initializer (`= {a, b}`, `f(x, {...})`), not a block.
+fn initializer(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    for i in (0..b.len()).rev() {
+        match b[i] {
+            b'}' => depth += 1,
+            b'{' => {
+                depth -= 1;
+                if depth == 0 {
+                    let before = text[..i].trim_end();
+                    return before.ends_with(['=', ',', '(', '[']) || before.ends_with("return");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_word(c: u8) -> bool {

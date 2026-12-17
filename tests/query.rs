@@ -576,3 +576,31 @@ fn called_through_interfaces_runtimes_and_traces() {
         "{why}"
     );
 }
+
+#[test]
+fn macro_aliases_lists_and_cplusplus_guards() {
+    let root = fixture("alias", "aliases");
+    carto(&root, &["index"]);
+    let report = carto(&root, &["report"]);
+    assert!(
+        !report.contains("shared.h ("),
+        "shared.h read without errors: {report}"
+    );
+    assert!(
+        !report.contains("codec.c ("),
+        "codec.c read without errors: {report}"
+    );
+    // `#define drawIt rc_draw`: the call goes to the function the name stands for
+    assert_eq!(
+        carto(&root, &["callers", "rc_draw"]),
+        "use.c:2  frame  (dir)\n"
+    );
+    // a list of macro calls building `tag##_init` entries of a table, `;` kept after the `= {...}`
+    for f in ["av1_init", "vp9_init", "h264_init"] {
+        assert_eq!(
+            carto(&root, &["callers", f]),
+            "codec.c:0  (top level)  (file)\n",
+            "{f}"
+        );
+    }
+}

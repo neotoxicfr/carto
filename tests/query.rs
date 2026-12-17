@@ -337,3 +337,46 @@ fn rust_crates_by_their_dependencies() {
         "app/src/extra.rs:3  run  (unique)\n"
     );
 }
+
+#[test]
+fn imports_lead_to_their_module() {
+    // two definitions of each name; the import says which one
+    let root = fixture("imports", "links");
+    carto(&root, &["index"]);
+    let callers = |t: &str| carto(&root, &["callers", t, "--loose"]);
+    assert_eq!(
+        callers("py/pkg/alpha.py:compute_total"),
+        "py/app.py:6  run  (import)\n"
+    );
+    assert_eq!(
+        callers("py/pkg/beta.py:compute_total"),
+        "py/app.py:6  run  (import)\npy/other.py:4  other  (import)\n"
+    );
+    assert_eq!(callers("dumps"), "", "json.dumps is the standard library's");
+    assert_eq!(
+        callers("js/a.js:formatDate"),
+        "js/main.js:5  main  (import)\n"
+    );
+    assert_eq!(
+        callers("js/b.js:formatDate"),
+        "js/main.js:5  main  (import)\njs/main.js:10  second  (import)\n"
+    );
+    assert_eq!(
+        callers("ts/util/index.ts:parseArgs"),
+        "ts/cli.ts:3  cli  (import)\n"
+    );
+    assert_eq!(callers("ts/other.ts:parseArgs"), "");
+    assert_eq!(
+        callers("go/alpha/alpha.go:Render"),
+        "go/main.go:10  main  (import)\n"
+    );
+    assert_eq!(
+        callers("go/beta/beta.go:Render"),
+        "go/main.go:10  main  (import)\n"
+    );
+    assert_eq!(
+        callers("Println"),
+        "",
+        "fmt.Println is the standard library's"
+    );
+}

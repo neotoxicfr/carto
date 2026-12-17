@@ -253,7 +253,130 @@ fn targets(ref_kind: &str, def_kind: &str) -> bool {
     }
 }
 
-pub fn rebuild(tx: &Transaction, deps: &crate::index::CrateDeps) -> anyhow::Result<()> {
+/// Where Python, JS/TS and Go imports lead: the files of a module.
+struct Modules {
+    path: HashMap<i64, (String, String)>,
+    by_path: HashMap<String, i64>,
+    /// Python: every trailing part of a module's dotted path (`pkg/mod`, `mod`) → its files.
+    py: HashMap<String, Vec<i64>>,
+    go_dirs: HashMap<String, Vec<i64>>,
+    go_mods: Vec<(String, String)>,
+    /// file → alias → (name, module)
+    uses: HashMap<i64, HashMap<String, (Option<String>, String)>>,
+}
+
+impl Modules {
+    fn load(tx: &Transaction, go_mods: &[(String, String)]) -> anyhow::Result<Modules> {
+        let mut m = Modules {
+            path: HashMap::new(),
+            by_path: HashMap::new(),
+            py: HashMap::new(),
+            go_dirs: HashMap::new(),
+            go_mods: go_mods.to_vec(),
+            uses: HashMap::new(),
+        };
+        let mut q = tx.prepare("select id, path, lang from files")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let (id, path, lang): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+            match lang.as_str() {
+                "python" => {
+                    let module = path.trim_end_matches(".py");
+                    let module = module.strip_suffix("/__init__").unwrap_or(module);
+                    let parts: Vec<&str> = module.split('/').collect();
+                    for i in 0..parts.len() {
+                        m.py.entry(parts[i..].join("/")).or_default().push(id);
+                    }
+                }
+                "go" => m.go_dirs.entry(parent(&path)).or_default().push(id),
+                _ => {}
+            }
+            m.by_path.insert(path.clone(), id);
+            m.path.insert(id, (path, lang));
+        }
+        let mut q = tx.prepare("select file, alias, name, module from imports")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            m.uses
+                .entry(r.get(0)?)
+                .or_default()
+                .insert(r.get(1)?, (r.get(2)?, r.get(3)?));
+        }
+        Ok(m)
+    }
+
+    /// The files of `module` imported from `file`: `Some(empty)` for a module from outside the repository,
+    /// `None` when it cannot be told.
+    fn files(&self, file: i64, module: &str) -> Option<Vec<i64>> {
+        let (path, lang) = self.path.get(&file)?;
+        let dir = parent(path);
+        let exact = |cands: &[String]| -> Option<Vec<i64>> {
+            let found: Vec<i64> = cands
+                .iter()
+                .filter_map(|c| self.by_path.get(c).copied())
+                .collect();
+            (!found.is_empty()).then_some(found)
+        };
+        match lang.as_str() {
+            "python" => {
+                let dots = module.len() - module.trim_start_matches('.').len();
+                let rest = module[dots..].replace('.', "/");
+                if dots > 0 {
+                    let mut base = dir;
+                    for _ in 1..dots {
+                        base = parent(&base);
+                    }
+                    let t = crate::index::join(&base, &rest);
+                    return exact(&[format!("{t}.py"), format!("{t}/__init__.py")]);
+                }
+                match self.py.get(&rest).map(Vec::as_slice) {
+                    None => Some(Vec::new()),
+                    Some([one]) => Some(vec![*one]),
+                    Some(_) => None,
+                }
+            }
+            "go" => {
+                if self.go_mods.is_empty() {
+                    return None;
+                }
+                for (d, m) in &self.go_mods {
+                    let rest = if module == m {
+                        Some("")
+                    } else {
+                        module
+                            .strip_prefix(m.as_str())
+                            .and_then(|r| r.strip_prefix('/'))
+                    };
+                    if let Some(rest) = rest {
+                        return self.go_dirs.get(&crate::index::join(d, rest)).cloned();
+                    }
+                }
+                Some(Vec::new())
+            }
+            _ if module.starts_with("./") || module.starts_with("../") => {
+                let t = crate::index::join(&dir, module);
+                let stem = t
+                    .strip_suffix(".js")
+                    .or_else(|| t.strip_suffix(".mjs"))
+                    .or_else(|| t.strip_suffix(".jsx"))
+                    .unwrap_or(&t);
+                let mut cands = vec![t.clone()];
+                for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+                    cands.push(format!("{stem}.{ext}"));
+                    cands.push(format!("{t}/index.{ext}"));
+                }
+                exact(&cands)
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn rebuild(
+    tx: &Transaction,
+    deps: &crate::index::CrateDeps,
+    go_mods: &[(String, String)],
+) -> anyhow::Result<()> {
     tx.execute("delete from edges", [])?;
     let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
     {
@@ -291,10 +414,77 @@ pub fn rebuild(tx: &Transaction, deps: &crate::index::CrateDeps) -> anyhow::Resu
         "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0), r.qual, s.owner, f.imports, f.krate from refs r \
          join files f on f.id = r.file left join symbols s on s.id = r.src",
     )?;
+    let modules = Modules::load(tx, go_mods)?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let (src, file): (Option<i64>, i64) = (r.get(0)?, r.get(1)?);
-        let (name, kind): (String, String) = (r.get(2)?, r.get(3)?);
+        let (name, mut kind): (String, String) = (r.get(2)?, r.get(3)?);
+        let mut qual: Option<String> = r.get(7)?;
+        // Python, JS/TS, Go: a name the file imports, or `m.f()` on an imported module, goes to that module
+        let mut from_import = false;
+        if let Some(uses) = modules.uses.get(&file) {
+            let by_alias = qual.is_some();
+            let hit = uses.get(qual.as_deref().unwrap_or(&name));
+            let here = by_name
+                .get(&name)
+                .is_some_and(|ds| ds.iter().any(|d| d.file == file));
+            if let Some((iname, module)) = hit.filter(|_| by_alias || !here) {
+                // (files, the name looked for, the type it belongs to)
+                let target = match (by_alias, iname) {
+                    (false, n) => modules
+                        .files(file, module)
+                        .map(|f| (f, n.clone().unwrap_or(name.clone()), None)),
+                    (true, None) => modules.files(file, module).map(|f| (f, name.clone(), None)),
+                    // `from pkg import mod` then `mod.f()`; else an imported class: `Foo.bar()`
+                    (true, Some(n)) => {
+                        let sub = if module.ends_with('.') {
+                            format!("{module}{n}")
+                        } else {
+                            format!("{module}.{n}")
+                        };
+                        match modules.files(file, &sub).filter(|f| !f.is_empty()) {
+                            Some(f) => Some((f, name.clone(), None)),
+                            None => modules
+                                .files(file, module)
+                                .map(|f| (f, name.clone(), Some(n.clone()))),
+                        }
+                    }
+                };
+                match target {
+                    // from outside the repository
+                    Some((files, _, _)) if files.is_empty() => continue,
+                    Some((files, wanted, owner)) => {
+                        let found: Vec<&Def> = by_name
+                            .get(&wanted)
+                            .into_iter()
+                            .flatten()
+                            .filter(|d| {
+                                files.contains(&d.file)
+                                    && targets(&kind, &d.kind)
+                                    && d.owner == owner
+                                    && Some(d.id) != src
+                            })
+                            .collect();
+                        if !found.is_empty() && found.len() <= FAN {
+                            for d in found {
+                                ins.execute(params![src, file, d.id, kind, "import"])?;
+                            }
+                            continue;
+                        }
+                    }
+                    None => {}
+                }
+                // not told: `m.f()` stays a call through a value, as before imports were read (`Foo.bar()` on an
+                // imported class still tries Foo's methods first)
+                if by_alias {
+                    kind = "method".into();
+                    from_import = true;
+                    if iname.is_none() {
+                        qual = None;
+                    }
+                }
+            }
+        }
         let Some(defs) = by_name.get(&name) else {
             continue;
         };
@@ -345,7 +535,6 @@ pub fn rebuild(tx: &Transaction, deps: &crate::index::CrateDeps) -> anyhow::Resu
             same
         };
         // `Foo::new()`: the `new` of type Foo; with no type of that name, a free function (`module::f()`)
-        let mut qual: Option<String> = r.get(7)?;
         // `self.f()`, `this.f()`: the current type's f; if it has none (inherited, trait default), as unqualified
         let on_self = qual.as_deref() == Some("Self") && kind == "method";
         if qual.as_deref() == Some("Self") {
@@ -366,7 +555,7 @@ pub fn rebuild(tx: &Transaction, deps: &crate::index::CrateDeps) -> anyhow::Resu
                 continue;
             }
         }
-        if on_self {
+        if on_self || from_import {
             qual = None;
         }
         let same: Vec<&Def> = match &qual {

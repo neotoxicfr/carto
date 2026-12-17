@@ -143,8 +143,50 @@ fn crate_deps(root: &Path, krates: &[String]) -> CrateDeps {
     out
 }
 
+/// Go: each go.mod above a Go file, as (its folder, its module path).
+fn go_modules(root: &Path, tx: &Connection) -> anyhow::Result<Vec<(String, String)>> {
+    let dirs: Vec<String> = tx
+        .prepare("select distinct path from files where lang = 'go'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|p| {
+            p.ok().map(|p| {
+                p.rsplit_once('/')
+                    .map_or(String::new(), |(d, _)| d.to_owned())
+            })
+        })
+        .collect();
+    let mut seen: HashMap<String, Option<String>> = HashMap::new();
+    for d in dirs {
+        let mut cur = Some(d.as_str());
+        while let Some(c) = cur {
+            if seen.contains_key(c) {
+                break;
+            }
+            let module = std::fs::read_to_string(root.join(c).join("go.mod"))
+                .ok()
+                .and_then(|t| {
+                    t.lines()
+                        .find_map(|l| l.trim().strip_prefix("module "))
+                        .map(|m| m.trim().trim_matches('"').to_owned())
+                });
+            let found = module.is_some();
+            seen.insert(c.to_owned(), module);
+            if found {
+                break;
+            }
+            cur = (!c.is_empty()).then(|| c.rsplit_once('/').map_or("", |(p, _)| p));
+        }
+    }
+    let mut out: Vec<(String, String)> = seen
+        .into_iter()
+        .filter_map(|(d, m)| Some((d, m?)))
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// `dir/rel` with `.` and `..` resolved, `/` separated.
-fn join(dir: &str, rel: &str) -> String {
+pub fn join(dir: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
     for p in rel.split(['/', '\\']) {
         match p {
@@ -293,6 +335,12 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     r.line
                 ])?;
             }
+            let mut ins = tx.prepare_cached(
+                "insert into imports(file, alias, name, module) values (?1,?2,?3,?4)",
+            )?;
+            for u in &p.uses {
+                ins.execute(params![file, u.alias, u.name, u.module])?;
+            }
         }
     }
     tx.execute(
@@ -305,6 +353,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let deps = crate_deps(root, &krates);
+    let go_mods = go_modules(root, &tx)?;
     let mut print: Vec<String> = deps
         .iter()
         .map(|(k, d)| {
@@ -317,6 +366,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         })
         .collect();
     print.sort();
+    print.extend(go_mods.iter().map(|(d, m)| format!("go:{d}={m}")));
     let print = print.join("\n");
     let before: Option<String> = tx
         .query_row("select value from meta where key = 'deps'", [], |r| {
@@ -329,7 +379,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
     )?;
     let changed = !gone.is_empty() || !parsed.is_empty() || before.as_ref() != Some(&print);
     if changed {
-        crate::resolve::rebuild(&tx, &deps)?;
+        crate::resolve::rebuild(&tx, &deps, &go_mods)?;
     }
     tx.commit()?;
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0));

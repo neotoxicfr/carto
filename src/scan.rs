@@ -56,6 +56,198 @@ pub struct Parsed {
     pub errors: u32,
     /// Rust: the crates its `use` and `extern crate` lines name (first path segment).
     pub imports: Vec<String>,
+    /// Python, JS/TS, Go: what it imports.
+    pub uses: Vec<Use>,
+}
+
+/// An import: `alias` names `name` of `module` (`None`: the module itself), the module as written (`..pkg.m`,
+/// `./x`, `example.com/p/q`).
+#[derive(Debug, Clone)]
+pub struct Use {
+    pub alias: String,
+    pub name: Option<String>,
+    pub module: String,
+}
+
+/// The imports of a Python, JavaScript, TypeScript or Go file.
+fn uses(lang: Lang, src: &[u8], root: Node) -> Vec<Use> {
+    let js = matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx);
+    if !(js || matches!(lang, Lang::Python | Lang::Go)) {
+        return Vec::new();
+    }
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    let unquote = |n: Node| text(n).trim_matches(['"', '\'', '`']).to_owned();
+    let mut out = Vec::new();
+    let mut push = |alias: String, name: Option<String>, module: &str| {
+        out.push(Use {
+            alias,
+            name,
+            module: module.to_owned(),
+        })
+    };
+    let mut c = root.walk();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        match (lang, n.kind()) {
+            // `import a.b as m`, `import a`
+            (Lang::Python, "import_statement") => {
+                for k in &kids {
+                    match k.kind() {
+                        "dotted_name" => {
+                            let m = text(*k);
+                            let first = m.split('.').next().unwrap_or("").to_owned();
+                            push(first.clone(), None, &first);
+                        }
+                        "aliased_import" => {
+                            if let (Some(m), Some(a)) = (
+                                k.child_by_field_name("name"),
+                                k.child_by_field_name("alias"),
+                            ) {
+                                push(text(a), None, &text(m));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `from .m import f, g as h`
+            (Lang::Python, "import_from_statement") => {
+                let Some(m) = n.child_by_field_name("module_name").map(text) else {
+                    continue;
+                };
+                let mut c2 = n.walk();
+                for k in n.children_by_field_name("name", &mut c2) {
+                    match k.kind() {
+                        "dotted_name" => push(text(k), Some(text(k)), &m),
+                        "aliased_import" => {
+                            if let (Some(x), Some(a)) = (
+                                k.child_by_field_name("name"),
+                                k.child_by_field_name("alias"),
+                            ) {
+                                push(text(a), Some(text(x)), &m);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // `import "a/b"`, `import x "a/b"`: the package's name is its folder's (`v2` aside)
+            (Lang::Go, "import_spec") => {
+                let Some(path) = n.child_by_field_name("path").map(unquote) else {
+                    continue;
+                };
+                let alias = match n.child_by_field_name("name").map(text) {
+                    Some(a) if a == "_" || a == "." => continue,
+                    Some(a) => a,
+                    None => {
+                        let mut segs = path.rsplit('/');
+                        let last = segs.next().unwrap_or("");
+                        let versioned = last.len() > 1
+                            && last.starts_with('v')
+                            && last[1..].bytes().all(|b| b.is_ascii_digit());
+                        let name = if versioned {
+                            segs.next().unwrap_or(last)
+                        } else {
+                            last
+                        };
+                        name.replace('-', "_")
+                    }
+                };
+                push(alias, None, &path);
+            }
+            // `import d, { a, b as c } from './x'`, `import * as ns from './x'`
+            (_, "import_statement") if js => {
+                let Some(from) = n.child_by_field_name("source").map(unquote) else {
+                    continue;
+                };
+                for clause in kids.iter().filter(|k| k.kind() == "import_clause") {
+                    let mut c2 = clause.walk();
+                    for k in clause.named_children(&mut c2) {
+                        match k.kind() {
+                            "identifier" => push(text(k), Some(text(k)), &from),
+                            "namespace_import" => {
+                                let mut c3 = k.walk();
+                                if let Some(id) =
+                                    k.named_children(&mut c3).find(|i| i.kind() == "identifier")
+                                {
+                                    push(text(id), None, &from);
+                                }
+                            }
+                            "named_imports" => {
+                                let mut c3 = k.walk();
+                                for s in k
+                                    .named_children(&mut c3)
+                                    .filter(|s| s.kind() == "import_specifier")
+                                {
+                                    let Some(name) = s.child_by_field_name("name").map(text) else {
+                                        continue;
+                                    };
+                                    let alias =
+                                        s.child_by_field_name("alias").map_or(name.clone(), text);
+                                    push(alias, Some(name), &from);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // `const m = require('./x')`, `const { a, b: c } = require('./x')`
+            (_, "variable_declarator") if js => {
+                let from = n
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind() == "call_expression")
+                    .filter(|v| {
+                        v.child_by_field_name("function")
+                            .is_some_and(|f| text(f) == "require")
+                    })
+                    .and_then(|v| v.child_by_field_name("arguments"))
+                    .and_then(|a| {
+                        let mut c2 = a.walk();
+                        a.named_children(&mut c2).find(|s| s.kind() == "string")
+                    })
+                    .map(unquote);
+                if let (Some(from), Some(target)) = (from, n.child_by_field_name("name")) {
+                    match target.kind() {
+                        "identifier" => push(text(target), None, &from),
+                        "object_pattern" => {
+                            let mut c2 = target.walk();
+                            for p in target.named_children(&mut c2) {
+                                match p.kind() {
+                                    "shorthand_property_identifier_pattern" => {
+                                        push(text(p), Some(text(p)), &from)
+                                    }
+                                    "pair_pattern" => {
+                                        if let (Some(k), Some(v)) = (
+                                            p.child_by_field_name("key"),
+                                            p.child_by_field_name("value"),
+                                        ) {
+                                            push(text(v), Some(text(k)), &from);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend(kids);
+    }
+    out
+}
+
+/// `m` in `m.f()`, when the receiver is a bare name.
+fn receiver(src: &[u8], node: Node) -> Option<String> {
+    let f = node.child_by_field_name("function")?;
+    let r = ["object", "operand"]
+        .iter()
+        .find_map(|k| f.child_by_field_name(k))?;
+    (r.kind() == "identifier").then(|| String::from_utf8_lossy(&src[r.byte_range()]).into_owned())
 }
 
 /// The crates a Rust file can name: first segments of its `use` lines and of any `a::b` path, the language's
@@ -154,6 +346,9 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
         errors: count_errors(root),
         ..Default::default()
     };
+    out.uses = uses(lang, src, root);
+    let aliases: std::collections::HashSet<&str> =
+        out.uses.iter().map(|u| u.alias.as_str()).collect();
     let names = query.capture_names();
     let mut seen = HashMap::new();
     let mut locals = std::collections::HashSet::new();
@@ -216,10 +411,24 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 sig,
             });
         } else {
+            // JavaScript tags `x.f()` by its arguments: the call is around them
+            let call = match node.kind() {
+                "arguments" => node.parent().unwrap_or(node),
+                _ => node,
+            };
+            let mut kind = ref_kind(kind, call);
+            let mut qual = qualifier(src, call);
+            // `m.f()` with `m` an import: a call into that module (or a static call on an imported class)
+            if kind == "method"
+                && qual.is_none()
+                && let Some(r) = receiver(src, call).filter(|r| aliases.contains(r.as_str()))
+            {
+                (kind, qual) = ("call", Some(r));
+            }
             out.refs.push(Ref {
                 name: text,
-                kind: ref_kind(kind, node).to_owned(),
-                qual: qualifier(src, node),
+                kind: kind.to_owned(),
+                qual,
                 line: node.start_position().row as u32 + 1,
                 src: None,
             });

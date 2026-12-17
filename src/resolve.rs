@@ -31,6 +31,7 @@ pub const COMMON: &[&str] = &[
     "all",
     "any",
     "append",
+    "resolve",
     "apply",
     "as_bytes",
     "as_mut",

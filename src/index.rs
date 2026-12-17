@@ -467,8 +467,13 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
             let p = match skip {
                 Some(_) => Parsed::default(),
                 None => {
-                    let blanked = c_like(&job.lang).then(|| blank.apply(&job.src)).flatten();
-                    let src = blanked.as_deref().unwrap_or(&job.src);
+                    // `#ifdef __cplusplus` settled as the language's compiler does, then the macros read as blank
+                    let settled = c_like(&job.lang)
+                        .then(|| crate::macros::settle_language(&job.src, job.lang == Lang::Cpp))
+                        .flatten();
+                    let src = settled.as_deref().unwrap_or(&job.src);
+                    let blanked = c_like(&job.lang).then(|| blank.apply(src)).flatten();
+                    let src = blanked.as_deref().unwrap_or(src);
                     let q = &queries[&job.lang];
                     let whole = scan::parse(job.lang, src, parser, q).unwrap_or_default();
                     // the repository's macros expanded, when that reads at least as well

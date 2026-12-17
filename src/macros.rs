@@ -214,6 +214,84 @@ const GNU: &[&str] = &["__attribute__", "__attribute", "__declspec"];
 /// `typeof` and its spellings (C23, GNU): blanked with its `( ... )`, `void*` in its place.
 const TYPEOF: &[&str] = &["__typeof__", "__typeof", "typeof"];
 
+/// What the compiler of the language read settles alone: `#ifdef __cplusplus` (`#ifndef`, `#if defined(...)`,
+/// `#if !defined(...)`) is true in C++ and false in C. Those groups' directives and the branch that compiler skips
+/// are blanked (lines kept), so a header's `extern "C" {`, opened and closed in two such groups, reads as one
+/// block. `None` when there is none, or one has an `#elif`.
+pub fn settle_language(src: &[u8], cpp: bool) -> Option<Vec<u8>> {
+    // per open group: Some(is its current branch taken) for a `__cplusplus` group, None for any other
+    let mut stack: Vec<Option<bool>> = Vec::new();
+    let mut out = src.to_vec();
+    let mut changed = false;
+    let (mut at, mut continued, mut blanked_before) = (0, false, false);
+    for line in src.split_inclusive(|&b| b == b'\n') {
+        let (start, end) = (at, at + line.len());
+        at = end;
+        let t = String::from_utf8_lossy(line);
+        let trimmed = t.trim_start();
+        let mut own = continued && blanked_before;
+        let directive = !continued && trimmed.starts_with('#');
+        if directive {
+            let rest = trimmed[1..].trim_start();
+            let w = rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("");
+            let cond: String = rest[w.len()..]
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split("/*")
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            match w {
+                "if" | "ifdef" | "ifndef" => {
+                    let says = match (w, cond.as_str()) {
+                        ("ifdef", "__cplusplus") => Some(true),
+                        ("ifndef", "__cplusplus") => Some(false),
+                        ("if", "__cplusplus" | "defined(__cplusplus)" | "defined__cplusplus") => {
+                            Some(true)
+                        }
+                        (
+                            "if",
+                            "!defined(__cplusplus)" | "!defined__cplusplus" | "!__cplusplus",
+                        ) => Some(false),
+                        _ => None,
+                    };
+                    own = says.is_some();
+                    stack.push(says.map(|s| s == cpp));
+                }
+                "else" => {
+                    if let Some(Some(taken)) = stack.last_mut() {
+                        *taken = !*taken;
+                        own = true;
+                    }
+                }
+                "elif" | "elifdef" | "elifndef" if matches!(stack.last(), Some(Some(_))) => {
+                    return None;
+                }
+                "endif" => own = matches!(stack.pop(), Some(Some(_))),
+                _ => {}
+            }
+        }
+        let skipped = stack.contains(&Some(false));
+        if own || skipped {
+            changed = true;
+            for c in &mut out[start..end] {
+                if *c != b'\n' {
+                    *c = b' ';
+                }
+            }
+        }
+        blanked_before = own || skipped;
+        continued = (directive || continued) && t.trim_end().ends_with('\\');
+    }
+    changed.then_some(out)
+}
+
 /// Two readings of a file whose `#if`/`#else` halves do not parse together: every first branch kept, then every
 /// last one, the others blanked (lines kept); conditional directives blanked too, `#if 0` bodies always. `None`
 /// when no conditional has a second branch.
@@ -1003,6 +1081,30 @@ mod tests {
             out(s),
             "void TEST_CASE() {\n  if (SUBCASE(\"s\")) {\n    run();\n  }\n}\n\nint x = MAX(1, 2);\n"
         );
+    }
+
+    #[test]
+    fn cplusplus_settled_by_language() {
+        let src = b"#ifdef __cplusplus\nextern \"C\" {\n#endif\nvoid g(void);\n#if !defined(__cplusplus)\nint c_only;\n#else\nint cpp_only;\n#endif\n#ifdef __cplusplus\n}\n#endif\n";
+        let words = |v: Vec<u8>| {
+            String::from_utf8(v)
+                .unwrap()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            words(super::settle_language(src, true).unwrap()),
+            "extern \"C\" { void g(void); int cpp_only; }"
+        );
+        assert_eq!(
+            words(super::settle_language(src, false).unwrap()),
+            "void g(void); int c_only;"
+        );
+        let out = super::settle_language(src, true).unwrap();
+        assert_eq!(out.len(), src.len());
+        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 12);
+        assert!(super::settle_language(b"#ifdef X\nint a;\n#endif\n", true).is_none());
     }
 
     #[test]

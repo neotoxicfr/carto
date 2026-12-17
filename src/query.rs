@@ -9,6 +9,7 @@ use rusqlite::{Connection, params};
 /// Links trusted by default; `ambiguous` ones only on request.
 const SURE: &str = "('file','dir','unique','ffi','type')";
 
+#[derive(Clone)]
 pub struct Hit {
     pub path: String,
     pub line: i64,
@@ -176,31 +177,38 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
         .collect::<Result<_, _>>()?;
     let cands: Vec<_> = cands
         .into_iter()
-        .filter(|c| plausible(&c.2) && !(is_js(&c.0) && handler(&c.2)))
+        .filter(|c| plausible(&c.2) && !(is_js(&c.0) && handler(&c.2)) && !c.0.ends_with(".d.ts"))
         .collect();
     let names: HashSet<&str> = cands.iter().map(|c| c.2.as_str()).collect();
     // how many times each candidate name is written anywhere in the repository
     let exclude = crate::index::excludes(db)?;
     let files = text_files(root, &exclude)?;
-    let counts: HashMap<String, usize> = files
+    let (counts, built): (HashMap<String, usize>, HashSet<String>) = files
         .par_iter()
         .map(|p| {
             let mut m: HashMap<String, usize> = HashMap::new();
+            let mut built = HashSet::new();
             if let Ok(b) = std::fs::read(p) {
-                for w in words(&String::from_utf8_lossy(&b)) {
+                let text = String::from_utf8_lossy(&b);
+                for w in words(&text) {
                     if names.contains(w) {
                         *m.entry(w.to_owned()).or_default() += 1;
                     }
                 }
+                built.extend(built_prefixes(&text));
             }
-            m
+            (m, built)
         })
-        .reduce(HashMap::new, |mut a, b| {
-            for (k, v) in b {
-                *a.entry(k).or_default() += v;
-            }
-            a
-        });
+        .reduce(
+            || (HashMap::new(), HashSet::new()),
+            |(mut a, mut pa), (b, pb)| {
+                for (k, v) in b {
+                    *a.entry(k).or_default() += v;
+                }
+                pa.extend(pb);
+                (a, pa)
+            },
+        );
     let defs: HashMap<&str, usize> = cands.iter().fold(HashMap::new(), |mut m, c| {
         *m.entry(c.2.as_str()).or_default() += 1;
         m
@@ -208,6 +216,12 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
     let mut out: Vec<Hit> = cands
         .iter()
         .filter(|c| counts.get(&c.2).copied().unwrap_or(0) <= defs[c.2.as_str()])
+        // `"stage_$x"`, `x_##f`, `f"part_{name}"`: names put together at run or build time
+        .filter(|c| {
+            !built
+                .iter()
+                .any(|p| c.2.len() > p.len() && c.2.starts_with(p.as_str()))
+        })
         .map(|c| Hit {
             path: c.0.clone(),
             line: c.1,
@@ -219,7 +233,28 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
     Ok(out)
 }
 
-/// Names a tool calls by convention, or that a language calls without naming them.
+/// Prefixes a name is built from: the word before `$`, `##`, `%s` or a `" +`, when it ends in `_`. Not `{`:
+/// format strings (`"has_{}"`) build far more file and key names than function names.
+fn built_prefixes(text: &str) -> Vec<String> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for m in ["$", "##", "%s", "\" +", "' +", "\"+", "'+"] {
+        for (at, _) in text.match_indices(m) {
+            let before = &text[..at];
+            let start = before
+                .char_indices()
+                .rev()
+                .find(|&(_, c)| !word(c))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let p = &before[start..];
+            if p.len() >= 2 && p.ends_with('_') && !p.starts_with(|c: char| c.is_ascii_digit()) {
+                out.push(p.to_owned());
+            }
+        }
+    }
+    out
+}
+
 fn is_js(path: &str) -> bool {
     [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"]
         .iter()
@@ -240,7 +275,10 @@ fn plausible(name: &str) -> bool {
             | "Len" | "Less" | "Swap" | "Format" | "MarshalJSON" | "UnmarshalJSON" | "MarshalYAML"
             | "UnmarshalYAML" | "MarshalText" | "UnmarshalText" | "Scan" | "Value"
     );
+    // `_Init_thread_header`: reserved names, called by the compiler or the C runtime
+    let reserved = name.starts_with('_') && name[1..].starts_with(|c: char| c.is_ascii_uppercase());
     let special = name.to_ascii_lowercase().starts_with("test")
+        || reserved
         || name.starts_with("__")
         || name.starts_with('~')
         || name.starts_with("operator");
@@ -279,7 +317,161 @@ fn text_files(root: &Path, exclude: &[String]) -> anyhow::Result<Vec<std::path::
 }
 
 /// Functions whose bodies are the same once whitespace and the name are set aside (5 lines or more).
-pub fn dupes(db: &Connection) -> anyhow::Result<Vec<Vec<Hit>>> {
+/// Copies: identical bodies, bodies identical once names and values are set aside, and pairs of bodies that
+/// share most of their token sequences (copied, then a few lines changed).
+pub struct Dupes {
+    pub exact: Vec<Vec<Hit>>,
+    pub renamed: Vec<Vec<Hit>>,
+    /// Families of near copies, with the lowest similarity between two linked members (%).
+    pub near: Vec<(Vec<Hit>, u32)>,
+}
+
+/// Share of equal MinHash values for two bodies to count as near copies (an estimate of their similarity).
+const NEAR: usize = 26; // of 32: about 80 %
+/// A bucket this full holds boilerplate (getters, tiny visitors), not copies worth reading.
+const BUCKET: usize = 40;
+/// The largest family of near copies shown.
+const FAMILY: usize = 12;
+
+pub fn dupes(db: &Connection) -> anyhow::Result<Dupes> {
+    let exact = exact_dupes(db)?;
+    let hit = |r: &rusqlite::Row| -> rusqlite::Result<Hit> {
+        Ok(Hit {
+            path: r.get(1)?,
+            line: r.get(2)?,
+            name: r.get(3)?,
+            conf: format!("{} lines", r.get::<_, i64>(4)?),
+        })
+    };
+    // same shape, not all the same body
+    let mut q = db.prepare(
+        "select s.shape, f.path, s.line, s.name, s.end_line - s.line + 1 from symbols s join files f on f.id = s.file \
+         where not s.test and not f.test and s.shape in (select shape from symbols where shape is not null and not test \
+         group by shape having count(*) > 1 and count(distinct body) > 1) order by s.end_line - s.line desc, s.shape, f.path",
+    )?;
+    let mut renamed: Vec<(String, Vec<Hit>)> = Vec::new();
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let shape: String = r.get(0)?;
+        let h = hit(r)?;
+        match renamed.last_mut() {
+            Some((s, v)) if *s == shape => v.push(h),
+            _ => renamed.push((shape, vec![h])),
+        }
+    }
+    // near copies: MinHash in 8 bands of 4, pairs that share a band, kept when most values agree
+    let mut q = db.prepare(
+        "select s.sig, f.path, s.line, s.name, s.end_line - s.line + 1, s.shape from symbols s join files f on f.id = s.file \
+         where s.sig is not null and not s.test and not f.test",
+    )?;
+    let mut all: Vec<(Vec<u32>, Hit, String, i64)> = Vec::new();
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let b: Vec<u8> = r.get(0)?;
+        let sig = b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        all.push((sig, hit(r)?, r.get(5)?, r.get(4)?));
+    }
+    let mut pairs: HashSet<(usize, usize)> = HashSet::new();
+    for band in 0..crate::scan::SIG / 4 {
+        let mut buckets: HashMap<&[u32], Vec<usize>> = HashMap::new();
+        for (i, a) in all.iter().enumerate() {
+            buckets
+                .entry(&a.0[band * 4..band * 4 + 4])
+                .or_default()
+                .push(i);
+        }
+        for v in buckets
+            .values()
+            .filter(|v| v.len() > 1 && v.len() <= BUCKET)
+        {
+            for (k, &i) in v.iter().enumerate() {
+                for &j in &v[k + 1..] {
+                    pairs.insert((i, j));
+                }
+            }
+        }
+    }
+    // a function and one written inside it are not copies of each other
+    let nested = |i: usize, j: usize| {
+        let (a, b) = (&all[i], &all[j]);
+        a.1.path == b.1.path
+            && (a.1.line..a.1.line + a.3).contains(&b.1.line)
+                | (b.1.line..b.1.line + b.3).contains(&a.1.line)
+    };
+    let mut parent: Vec<usize> = (0..all.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut low: HashMap<usize, u32> = HashMap::new();
+    let mut linked: Vec<(usize, usize, u32)> = Vec::new();
+    for (i, j) in pairs {
+        if all[i].2 == all[j].2 || nested(i, j) {
+            continue;
+        }
+        let same = all[i]
+            .0
+            .iter()
+            .zip(&all[j].0)
+            .filter(|(a, b)| a == b)
+            .count();
+        if same >= NEAR {
+            linked.push((i, j, (same * 100 / crate::scan::SIG) as u32));
+        }
+    }
+    for &(i, j, _) in &linked {
+        let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+        parent[a] = b;
+    }
+    for &(i, _, pct) in &linked {
+        let r = find(&mut parent, i);
+        let e = low.entry(r).or_insert(100);
+        *e = (*e).min(pct);
+    }
+    let mut fam: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(i, j, _) in &linked {
+        for k in [i, j] {
+            let r = find(&mut parent, k);
+            fam.entry(r).or_default().push(k);
+        }
+    }
+    let mut near: Vec<(Vec<Hit>, u32, i64)> = fam
+        .into_iter()
+        .map(|(r, mut v)| {
+            v.sort_unstable();
+            v.dedup();
+            v.sort_by(|&a, &b| {
+                (&all[a].1.path, all[a].1.line).cmp(&(&all[b].1.path, all[b].1.line))
+            });
+            let lines = v.iter().map(|&k| all[k].3).min().unwrap_or(0) * (v.len() as i64 - 1);
+            (
+                v.iter().map(|&k| all[k].1.clone()).collect(),
+                low[&r],
+                lines,
+            )
+        })
+        .collect();
+    // past this, a family is a pattern repeated across the code base (visitors, handlers), not copies to merge
+    near.retain(|f| f.0.len() <= FAMILY);
+    // most code to save first
+    near.sort_by(|a, b| b.2.cmp(&a.2).then(a.0[0].path.cmp(&b.0[0].path)));
+    let near = near.into_iter().map(|(v, pct, _)| (v, pct)).collect();
+    Ok(Dupes {
+        exact,
+        renamed: renamed.into_iter().map(|(_, v)| v).collect(),
+        near,
+    })
+}
+
+fn exact_dupes(db: &Connection) -> anyhow::Result<Vec<Vec<Hit>>> {
     let mut q = db.prepare(
         "select s.body, f.path, s.line, s.name, s.end_line - s.line + 1 from symbols s join files f on f.id = s.file \
          where s.body in (select body from symbols where body is not null and not test group by body having count(*) > 1) \

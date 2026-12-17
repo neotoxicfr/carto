@@ -85,3 +85,21 @@ fn dead_leads_and_dupes() {
         "{dupes}"
     );
 }
+
+#[test]
+fn renamed_and_near_copies() {
+    let root = fixture("values", "dupes");
+    carto(&root, &["index"]);
+    let d = carto(&root, &["dupes"]);
+    let renamed = d
+        .split("groups identical but for names and values")
+        .nth(1)
+        .unwrap();
+    let renamed = renamed.split("families of near copies").next().unwrap();
+    assert!(
+        renamed.contains("total_price") && renamed.contains("total_cost"),
+        "{d}"
+    );
+    let near = d.split("families of near copies").nth(1).unwrap();
+    assert!(near.contains("total_weight"), "{d}");
+}

@@ -29,6 +29,10 @@ pub struct Sym {
     pub owner: Option<String>,
     /// Hash of the body without whitespace and without the name, for functions of 5 lines or more.
     pub body: Option<String>,
+    /// Hash of the body's tokens with every name and value set aside: equal for a copy with names changed.
+    pub shape: Option<String>,
+    /// MinHash of the body's token 5-grams (`SIG` values): close for a copy with a few lines changed.
+    pub sig: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +154,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
     };
     let names = query.capture_names();
     let mut seen = HashMap::new();
+    let mut locals = std::collections::HashSet::new();
     let mut cursor = QueryCursor::new();
     let mut it = cursor.matches(query, root, src);
     while let Some(m) = it.next() {
@@ -157,7 +162,9 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
         let mut tag = None;
         for c in m.captures() {
             let n = names[c.index as usize];
-            if n == "name" {
+            if n == "local" {
+                locals.insert(src[c.node.byte_range()].to_vec());
+            } else if n == "name" {
                 name = Some(c.node);
             } else if let Some(rest) = n.strip_prefix("definition.") {
                 tag = Some((true, rest, c.node));
@@ -183,6 +190,12 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
             let lines = node.end_position().row - node.start_position().row + 1;
             let body = (lines >= 5 && matches!(kind, "function" | "method"))
                 .then(|| body_hash(src, node, &text));
+            let (shape, sig) = match body {
+                Some(_) => shape(node),
+                None => (None, None),
+            };
+            // under 10 lines, near copies are mostly the same idiom (a `match` to a name, a getter)
+            let sig = sig.filter(|_| lines >= 10);
             out.syms.push(Sym {
                 name: text,
                 kind: kind.to_owned(),
@@ -195,6 +208,8 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 implicit: is_implicit(lang, src, node),
                 owner: owner(src, node),
                 body,
+                shape,
+                sig,
             });
         } else {
             out.refs.push(Ref {
@@ -208,6 +223,9 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
             out.refs.last_mut().unwrap().src = Some(node.start_byte());
         }
     }
+    // a callback named like a variable or parameter of this file is most likely that variable
+    out.refs
+        .retain(|r| r.kind != "callback" || !locals.contains(r.name.as_bytes()));
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
     if lang == Lang::Rust {
@@ -312,9 +330,24 @@ fn owner(src: &[u8], node: Node) -> Option<String> {
     None
 }
 
-/// `Foo` in `Foo::new()` (Rust) or `ns::f()` (C++).
+/// `Foo` in `Foo::new()` (Rust) or `ns::f()` (C++); `Self` for a call on `self` or `this`.
 fn qualifier(src: &[u8], node: Node) -> Option<String> {
-    let f = node.child_by_field_name("function")?;
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    let receiver = match node.child_by_field_name("function") {
+        Some(f) => ["value", "argument", "object", "operand"]
+            .iter()
+            .find_map(|k| f.child_by_field_name(k)),
+        // Java: method_invocation names its receiver `object`
+        None => node.child_by_field_name("object"),
+    };
+    if receiver.is_some_and(|r| matches!(text(r).as_str(), "self" | "this" | "Self")) {
+        return Some("Self".into());
+    }
+    // `.map(Foo::bar)`: a function passed by its path
+    let f = match node.kind() {
+        "scoped_identifier" => node,
+        _ => node.child_by_field_name("function")?,
+    };
     let path = match f.kind() {
         "scoped_identifier" => f.child_by_field_name("path")?,
         "qualified_identifier" => f.child_by_field_name("scope")?,
@@ -352,8 +385,79 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
             .is_some_and(|i| i.kind() == "impl_item" && i.child_by_field_name("trait").is_some()),
         Lang::Cpp | Lang::CSharp => head(src, node).contains("override"),
         Lang::Java => before(src, node, 60).contains("@Override"),
+        // `(function name() { ... })(...)`: called where it is written
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => node
+            .parent()
+            .filter(|p| p.kind() == "parenthesized_expression")
+            .and_then(|p| p.parent())
+            .is_some_and(|c| c.kind() == "call_expression"),
         _ => false,
     }
+}
+
+/// MinHash size: 32 values, read in 8 bands of 4 by `query::dupes`.
+pub const SIG: usize = 32;
+/// Fewer tokens than this: too small to call two functions copies of each other.
+const MIN_TOKENS: usize = 40;
+
+/// A function's tokens with names and values set aside (`$I`, `$L`), comments dropped: its shape hash, and
+/// the MinHash of its 5-token shingles.
+fn shape(node: Node) -> (Option<String>, Option<Vec<u8>>) {
+    let mut toks: Vec<&str> = Vec::new();
+    let mut c = node.walk();
+    'walk: loop {
+        let n = c.node();
+        let kind = n.kind();
+        let leaf = n.child_count() == 0;
+        let value = kind.contains("literal")
+            || kind.contains("string")
+            || kind.contains("number")
+            || kind == "char";
+        if kind.contains("comment") {
+        } else if value {
+            toks.push("$L");
+        } else if leaf {
+            toks.push(if kind.contains("identifier") {
+                "$I"
+            } else {
+                kind
+            });
+        }
+        if !value && !kind.contains("comment") && c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() || c.node() == node {
+                break 'walk;
+            }
+        }
+    }
+    if toks.len() < MIN_TOKENS {
+        return (None, None);
+    }
+    let shape = blake3::hash(toks.join(" ").as_bytes()).to_hex()[..16].to_owned();
+    // a table written as code (`match self { A => "a", B => "b", ... }`) repeats itself: every such function
+    // would look like every other, so it gets no signature
+    let grams: std::collections::HashSet<&[&str]> = toks.windows(5).collect();
+    if grams.len() * 2 < toks.len() {
+        return (Some(shape), None);
+    }
+    let mut sig = [u32::MAX; SIG];
+    for w in toks.windows(5) {
+        let h = blake3::hash(w.join(" ").as_bytes());
+        let x = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap());
+        for (i, m) in sig.iter_mut().enumerate() {
+            // splitmix64 of x and the function's index: SIG independent hashes from one
+            let mut z = x ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *m = (*m).min((z ^ (z >> 31)) as u32);
+        }
+    }
+    (
+        Some(shape),
+        Some(sig.iter().flat_map(|v| v.to_le_bytes()).collect()),
+    )
 }
 
 fn body_hash(src: &[u8], node: Node, name: &str) -> String {

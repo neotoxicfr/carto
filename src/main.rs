@@ -227,11 +227,27 @@ fn main() -> anyhow::Result<()> {
             println!("{}", out.display());
         }
         Cmd::Dupes => {
-            let groups = query::dupes(&db::open_existing(&root)?)?;
-            println!("{} groups of identical functions", groups.len());
-            for g in groups {
+            let d = query::dupes(&db::open_existing(&root)?)?;
+            println!("{} groups of identical functions", d.exact.len());
+            for g in &d.exact {
                 println!();
-                print_hits(&g);
+                print_hits(g);
+            }
+            println!(
+                "\n{} groups identical but for names and values",
+                d.renamed.len()
+            );
+            for g in &d.renamed {
+                println!();
+                print_hits(g);
+            }
+            println!(
+                "\n{} families of near copies (about 80 % of their code in common or more)",
+                d.near.len()
+            );
+            for (g, pct) in &d.near {
+                println!("\n{pct} % alike or more");
+                print_hits(g);
             }
         }
     }

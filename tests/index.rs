@@ -87,3 +87,42 @@ fn another_crate_only_when_named() {
     assert_eq!(link("caller_c"), "none"); // never names alpha_core
     assert_eq!(link("caller_d"), "unique"); // `alpha_core::shared_thing()` with no `use`
 }
+
+#[test]
+fn functions_passed_as_values_and_self_calls() {
+    let root = fixture("values", "links");
+    carto(&root, &["index"]);
+    let c = db(&root);
+    let links = |from: &str, to: &str| -> Vec<(String, String)> {
+        c.prepare(
+            "select e.kind, e.conf from edges e join symbols a on a.id = e.src join symbols b on b.id = e.dst \
+             where a.name = ?1 and b.name = ?2",
+        )
+        .unwrap()
+        .query_map([from, to], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let one = |k: &str, c: &str| vec![(k.to_owned(), c.to_owned())];
+    assert_eq!(links("start_worker", "worker"), one("callback", "file")); // thread entry
+    assert!(links("start_worker", "count").is_empty()); // a variable, not a function
+    assert_eq!(links("run_all", "double"), one("callback", "file")); // .map(double)
+    // self.bump() is Acc's bump, not Other's
+    let bump: Vec<i64> = c
+        .prepare("select b.line from edges e join symbols a on a.id = e.src join symbols b on b.id = e.dst where a.name = 'twice'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(bump, [4, 4]);
+    assert_eq!(links("go", "step"), one("method", "type"));
+    let dead = carto(&root, &["dead"]);
+    for used in ["worker", "on_read", "double", "loop", "boot", "stage_fetch"] {
+        assert!(
+            !dead.contains(&format!("  {used}  ")),
+            "{used} listed as dead:\n{dead}"
+        );
+    }
+}

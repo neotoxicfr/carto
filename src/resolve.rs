@@ -248,6 +248,7 @@ fn targets(ref_kind: &str, def_kind: &str) -> bool {
     match ref_kind {
         "macro" => def_kind == "macro",
         "call" | "send" | "method" => matches!(def_kind, "function" | "method" | "class"),
+        "callback" => matches!(def_kind, "function" | "method"),
         _ => matches!(def_kind, "class" | "interface" | "type" | "module"),
     }
 }
@@ -322,6 +323,8 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
         };
         // `Foo::new()`: the `new` of type Foo; with no type of that name, a free function (`module::f()`)
         let mut qual: Option<String> = r.get(7)?;
+        // `self.f()`, `this.f()`: the current type's f; if it has none (inherited, trait default), as unqualified
+        let on_self = qual.as_deref() == Some("Self") && kind == "method";
         if qual.as_deref() == Some("Self") {
             qual = r.get(8)?;
         }
@@ -339,6 +342,9 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
                 }
                 continue;
             }
+        }
+        if on_self {
+            qual = None;
         }
         let same: Vec<&Def> = match &qual {
             // Rust `module::f()`: a function of a file or folder of that name, else a library's (`fs::`, `mem::`)
@@ -367,8 +373,9 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             continue;
         }
         let common = name.len() < 3 || COMMON.contains(&name.as_str());
+        let callback = kind == "callback";
         // a call through a value is only trusted when one definition can be meant
-        let most = if kind == "method" { 1 } else { FAN };
+        let most = if kind == "method" || callback { 1 } else { FAN };
         let in_dir = same.iter().filter(|d| d.dir == dir).count();
         let (picked, conf): (Vec<&Def>, &str) = if same.iter().any(|d| d.file == file) {
             (
@@ -377,7 +384,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             )
         } else if common {
             continue;
-        } else if in_dir > 0 {
+        } else if in_dir > 0 && !callback {
             if in_dir > most {
                 continue;
             }
@@ -392,7 +399,7 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
                     "unique"
                 },
             )
-        } else if !same.is_empty() && same.len() <= FAN && kind != "method" {
+        } else if !same.is_empty() && same.len() <= FAN && kind != "method" && !callback {
             (same, "ambiguous")
         } else {
             continue;

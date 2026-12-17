@@ -58,6 +58,92 @@ const EXTRA_RUST: &str = r#"
 (token_tree (identifier) @name . (token_tree)) @reference.call
 "#;
 
+// A function named where a value goes: thread entries, callbacks, handler tables (`CreateThread(.., f, ..)`,
+// `{ "name", f }`, `ops.read = f`). A name the file also declares as a variable or parameter (`@local`) is
+// not taken for a function.
+const CALLBACK_C: &str = r#"
+(parameter_declaration declarator: (identifier) @local)
+(parameter_declaration declarator: (pointer_declarator declarator: (identifier) @local))
+(init_declarator declarator: (identifier) @local)
+(init_declarator declarator: (pointer_declarator declarator: (identifier) @local))
+(declaration declarator: (identifier) @local)
+(array_declarator declarator: (identifier) @local)
+(argument_list (identifier) @name) @reference.callback
+(argument_list (pointer_expression argument: (identifier) @name)) @reference.callback
+(initializer_list (identifier) @name) @reference.callback
+(initializer_pair value: (identifier) @name) @reference.callback
+(assignment_expression right: (identifier) @name) @reference.callback
+"#;
+
+const CALLBACK_RUST: &str = r#"
+(let_declaration pattern: (identifier) @local)
+(parameter pattern: (identifier) @local)
+(closure_parameters (identifier) @local)
+(tuple_pattern (identifier) @local)
+(for_expression pattern: (identifier) @local)
+(tuple_struct_pattern (identifier) @local)
+(arguments (identifier) @name) @reference.callback
+(arguments (scoped_identifier name: (identifier) @name) @reference.callback)
+(field_initializer value: (identifier) @name) @reference.callback
+"#;
+
+const CALLBACK_GO: &str = r#"
+(parameter_declaration name: (identifier) @local)
+(short_var_declaration left: (expression_list (identifier) @local))
+(var_spec name: (identifier) @local)
+(argument_list (identifier) @name) @reference.callback
+(keyed_element (literal_element (identifier) @name)) @reference.callback
+"#;
+
+const CALLBACK_PYTHON: &str = r#"
+(parameters (identifier) @local)
+(default_parameter name: (identifier) @local)
+(assignment left: (identifier) @local)
+(for_statement left: (identifier) @local)
+(pattern_list (identifier) @local)
+(tuple_pattern (identifier) @local)
+(argument_list (identifier) @name) @reference.callback
+(keyword_argument value: (identifier) @name) @reference.callback
+(keyword_argument value: (attribute attribute: (identifier) @name)) @reference.callback
+"#;
+
+const CALLBACK_JS: &str = r#"
+(variable_declarator name: (identifier) @local)
+(shorthand_property_identifier_pattern) @local
+(pair_pattern value: (identifier) @local)
+(array_pattern (identifier) @local)
+(arguments (identifier) @name) @reference.callback
+(arguments (member_expression object: (this) property: (property_identifier) @name)) @reference.callback
+(pair value: (identifier) @name) @reference.callback
+(assignment_expression right: (identifier) @name) @reference.callback
+"#;
+
+// C++'s references and range-for variables
+const LOCAL_CPP: &str = r#"
+(reference_declarator (identifier) @local)
+(for_range_loop declarator: (identifier) @local)
+"#;
+
+// JavaScript's parameters are bare identifiers; TypeScript wraps them (`required_parameter`)
+const LOCAL_JS: &str = "(formal_parameters (identifier) @local)\n";
+
+const CALLBACK_TS: &str = r#"
+(required_parameter (identifier) @local)
+(optional_parameter (identifier) @local)
+"#;
+
+const CALLBACK_JAVA: &str = r#"
+(variable_declarator name: (identifier) @local)
+(formal_parameter name: (identifier) @local)
+(method_reference (identifier) @name .) @reference.callback
+"#;
+
+const CALLBACK_CSHARP: &str = r#"
+(variable_declarator (identifier) @local)
+(parameter name: (identifier) @local)
+(argument (identifier) @name) @reference.callback
+"#;
+
 const BASH: &str = r#"
 (function_definition name: (word) @name) @definition.function
 (command name: (command_name (word) @name)) @reference.call
@@ -120,18 +206,28 @@ impl Lang {
     pub fn query_source(self) -> String {
         match self {
             Lang::Bash => BASH.to_owned(),
-            Lang::C => [tree_sitter_c::TAGS_QUERY, EXTRA_C].concat(),
-            Lang::Cpp => [tree_sitter_cpp::TAGS_QUERY, EXTRA_CPP].concat(),
-            Lang::CSharp => tree_sitter_c_sharp::TAGS_QUERY.to_owned(),
-            Lang::Go => tree_sitter_go::TAGS_QUERY.to_owned(),
-            Lang::Java => tree_sitter_java::TAGS_QUERY.to_owned(),
-            Lang::JavaScript => tree_sitter_javascript::TAGS_QUERY.to_owned(),
-            Lang::Python => tree_sitter_python::TAGS_QUERY.to_owned(),
-            Lang::Rust => [tree_sitter_rust::TAGS_QUERY, EXTRA_RUST].concat(),
+            Lang::C => [tree_sitter_c::TAGS_QUERY, EXTRA_C, CALLBACK_C].concat(),
+            Lang::Cpp => [
+                tree_sitter_cpp::TAGS_QUERY,
+                EXTRA_CPP,
+                CALLBACK_C,
+                LOCAL_CPP,
+            ]
+            .concat(),
+            Lang::CSharp => [tree_sitter_c_sharp::TAGS_QUERY, CALLBACK_CSHARP].concat(),
+            Lang::Go => [tree_sitter_go::TAGS_QUERY, CALLBACK_GO].concat(),
+            Lang::Java => [tree_sitter_java::TAGS_QUERY, CALLBACK_JAVA].concat(),
+            Lang::JavaScript => {
+                [tree_sitter_javascript::TAGS_QUERY, CALLBACK_JS, LOCAL_JS].concat()
+            }
+            Lang::Python => [tree_sitter_python::TAGS_QUERY, CALLBACK_PYTHON].concat(),
+            Lang::Rust => [tree_sitter_rust::TAGS_QUERY, EXTRA_RUST, CALLBACK_RUST].concat(),
             // TypeScript extends JavaScript: its tags.scm only covers what JavaScript's lacks
             Lang::Tsx | Lang::TypeScript => [
                 tree_sitter_javascript::TAGS_QUERY,
                 tree_sitter_typescript::TAGS_QUERY,
+                CALLBACK_JS,
+                CALLBACK_TS,
             ]
             .concat(),
         }

@@ -760,6 +760,17 @@ pub struct Dupes {
     pub near: Vec<(Vec<Hit>, u32)>,
     /// A run of code found in two functions (at least one longer than the run): each side's lines.
     pub fragments: Vec<[Hit; 2]>,
+    /// The same, with the local names changed.
+    pub renamed_fragments: Vec<[Hit; 2]>,
+}
+
+/// The lines a fragment's hit covers: `lines a-b` in its conf.
+fn span(h: &Hit) -> (i64, i64) {
+    h.conf
+        .strip_prefix("lines ")
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+        .unwrap_or((h.line, h.line))
 }
 
 /// Runs of code shared by two functions that are not copies of each other as a whole: a fragment pasted into a
@@ -768,6 +779,7 @@ fn fragments(
     db: &Connection,
     min_lines: i64,
     grouped: &HashSet<(&str, i64, &str, i64)>,
+    renamed: bool,
 ) -> anyhow::Result<Vec<[Hit; 2]>> {
     struct S {
         path: String,
@@ -787,6 +799,9 @@ fn fragments(
         let blob: Vec<u8> = r.get(0)?;
         for c in blob.as_chunks::<16>().0 {
             let h = i64::from_le_bytes(c[..8].try_into()?);
+            if (h & 1 == 1) != renamed {
+                continue;
+            }
             let a = u32::from_le_bytes(c[8..12].try_into()?);
             let b = u32::from_le_bytes(c[12..].try_into()?);
             by_hash
@@ -1036,12 +1051,25 @@ pub fn dupes(db: &Connection) -> anyhow::Result<Dupes> {
             }
         }
     }
-    let fragments = fragments(db, 6, &grouped)?;
+    let exact_fragments = fragments(db, 6, &grouped, false)?;
+    // renamed: 8 lines or more, and not a fragment found above with its names
+    let overlaps = |a: &Hit, b: &Hit| {
+        a.path == b.path && a.name == b.name && span(a).0 <= span(b).1 && span(b).0 <= span(a).1
+    };
+    let renamed_fragments = fragments(db, 8, &grouped, true)?
+        .into_iter()
+        .filter(|[a, b]| {
+            !exact_fragments.iter().any(|[x, y]| {
+                (overlaps(a, x) && overlaps(b, y)) || (overlaps(a, y) && overlaps(b, x))
+            })
+        })
+        .collect();
     Ok(Dupes {
         exact,
         renamed,
         near,
-        fragments,
+        fragments: exact_fragments,
+        renamed_fragments,
     })
 }
 

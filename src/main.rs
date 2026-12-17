@@ -436,9 +436,11 @@ fn main() -> anyhow::Result<()> {
                     .map(|(g, pct)| serde_json::json!({"similarity": pct, "members": hits_json(g)}))
                     .collect();
                 let fragments: Vec<_> = d.fragments.iter().map(|p| hits_json(p)).collect();
+                let renamed_fragments: Vec<_> =
+                    d.renamed_fragments.iter().map(|p| hits_json(p)).collect();
                 print_json(
                     &serde_json::json!({"identical": groups(&d.exact), "renamed": groups(&d.renamed),
-                    "near": near, "fragments": fragments}),
+                    "near": near, "fragments": fragments, "renamed_fragments": renamed_fragments}),
                 );
                 return Ok(());
             }
@@ -468,6 +470,14 @@ fn main() -> anyhow::Result<()> {
                 d.fragments.len()
             );
             for p in &d.fragments {
+                println!();
+                print_hits(p);
+            }
+            println!(
+                "\n{} fragments found in two functions with their local names changed (8 lines or more)",
+                d.renamed_fragments.len()
+            );
+            for p in &d.renamed_fragments {
                 println!();
                 print_hits(p);
             }

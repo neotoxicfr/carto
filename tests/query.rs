@@ -443,6 +443,18 @@ fn fragments_copied_into_longer_functions() {
         "{out}"
     );
     assert!(out.contains("\n1 fragments found"), "{out}");
+    // c.c holds the same loop with its names changed
+    let renamed = out.split("local names changed").nth(1).unwrap_or("");
+    assert!(
+        renamed.contains("c.c:")
+            && renamed.contains("  tally  (lines ")
+            && renamed.contains("  score  (lines "),
+        "{out}"
+    );
+    assert!(
+        !out.contains("\n0 fragments found in two functions with"),
+        "{out}"
+    );
 }
 
 #[test]

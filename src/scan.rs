@@ -888,11 +888,17 @@ pub fn merge(mut readings: Vec<Parsed>) -> Parsed {
 /// `FRAG_TOKENS + FRAG_WINDOW - 1` tokens leaves a fingerprint in both functions.
 const FRAG_TOKENS: usize = 40;
 const FRAG_WINDOW: usize = 24;
+/// The same with local names set aside, longer: a renamed fragment is told from a common idiom by its length.
+const RENAMED_TOKENS: usize = 48;
 
-/// Winnowed fingerprints of a body's runs of `FRAG_TOKENS` tokens (names kept, values set aside), each with the
-/// lines it spans.
+/// Winnowed fingerprints of a body's runs of tokens, each with the lines it spans: runs of `FRAG_TOKENS` with
+/// names kept and values set aside (even hashes), then runs of `RENAMED_TOKENS` where the local names (an
+/// identifier not called) only count by where they first appear in the run (odd hashes).
 fn fragments(src: &[u8], node: Node) -> Vec<(i64, u32, u32)> {
-    let mut toks: Vec<(u64, u32)> = Vec::new();
+    // each token: its hash, its line, and whether it is a local name
+    let mut toks: Vec<(u64, u32, bool)> = Vec::new();
+    // and whether it is a name at all
+    let mut named: Vec<bool> = Vec::new();
     let fnv = |b: &[u8]| {
         b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
             (h ^ x as u64).wrapping_mul(0x100_0000_01b3)
@@ -910,14 +916,22 @@ fn fragments(src: &[u8], node: Node) -> Vec<(i64, u32, u32)> {
         let row = n.start_position().row as u32 + 1;
         if kind.contains("comment") {
         } else if value {
-            toks.push((fnv(b"$L"), row));
+            toks.push((fnv(b"$L"), row, false));
+            named.push(false);
         } else if n.child_count() == 0 {
             let t = if kind.contains("identifier") {
                 &src[n.byte_range()]
             } else {
                 kind.as_bytes()
             };
-            toks.push((fnv(t), row));
+            // a local name: a plain identifier, not a part of a path (`Rmw::Add`, `ns::f`)
+            let path = kind == "identifier"
+                && n.parent().is_some_and(|p| {
+                    let k = p.kind();
+                    k.contains("scoped") || k.contains("qualified") || k.contains("path")
+                });
+            toks.push((fnv(t), row, kind == "identifier" && !path));
+            named.push(kind.contains("identifier"));
         }
         if !value && !kind.contains("comment") && c.goto_first_child() {
             continue;
@@ -928,30 +942,105 @@ fn fragments(src: &[u8], node: Node) -> Vec<(i64, u32, u32)> {
             }
         }
     }
-    if toks.len() < FRAG_TOKENS + FRAG_WINDOW {
-        return Vec::new();
+    // a name followed by `(` is called: a function, kept
+    let open = fnv(b"(");
+    for i in 0..toks.len().saturating_sub(1) {
+        if toks[i + 1].0 == open {
+            toks[i].2 = false;
+        }
     }
-    let grams: Vec<u64> = toks
+    let mix = |h: u64, t: u64| h.rotate_left(5) ^ t;
+    let exact: Vec<u64> = toks
         .windows(FRAG_TOKENS)
+        .map(|w| w.iter().fold(0u64, |h, t| mix(h, t.0)))
+        .collect();
+    let renamed: Vec<u64> = toks
+        .windows(RENAMED_TOKENS)
         .map(|w| {
-            w.iter()
-                .fold(0u64, |h, t| h.rotate_left(5) ^ t.0)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            let mut seen: Vec<u64> = Vec::new();
+            let mut reused = 0;
+            let h = w.iter().fold(0u64, |h, t| {
+                if !t.2 {
+                    return mix(h, t.0);
+                }
+                let at = match seen.iter().position(|&s| s == t.0) {
+                    Some(at) => {
+                        reused += 1;
+                        at
+                    }
+                    None => {
+                        seen.push(t.0);
+                        seen.len() - 1
+                    }
+                };
+                mix(h, 0x5eed ^ at as u64)
+            });
+            // code uses its names again; a list of distinct names (a `switch` of constants) does not
+            if reused >= RENAMED_TOKENS / 12 {
+                h
+            } else {
+                u64::MAX
+            }
         })
         .collect();
-    let mut out: Vec<(i64, u32, u32)> = Vec::new();
+    // a run with few names is a table of values, not code: set aside
+    let count = |flag: &dyn Fn(usize) -> bool| {
+        let mut sums = vec![0usize; toks.len() + 1];
+        for i in 0..toks.len() {
+            sums[i + 1] = sums[i] + flag(i) as usize;
+        }
+        sums
+    };
+    let names = count(&|i| named[i]);
+    let locals = count(&|i| toks[i].2);
+    let keep = |grams: Vec<u64>, sums: &[usize], len: usize, least: usize| -> Vec<u64> {
+        grams
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| {
+                if sums[i + len] - sums[i] >= least {
+                    g
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect()
+    };
+    let exact = keep(exact, &names, FRAG_TOKENS, FRAG_TOKENS / 8);
+    let renamed = keep(renamed, &locals, RENAMED_TOKENS, RENAMED_TOKENS / 6);
+    let mut out = winnow(&exact, &toks, FRAG_TOKENS, 0);
+    out.extend(winnow(&renamed, &toks, RENAMED_TOKENS, 1));
+    out
+}
+
+/// The rightmost smallest hash of each window of `FRAG_WINDOW` runs, with the lines its run spans; `parity` is
+/// the hash's last bit.
+fn winnow(
+    grams: &[u64],
+    toks: &[(u64, u32, bool)],
+    len: usize,
+    parity: u64,
+) -> Vec<(i64, u32, u32)> {
+    // a run set aside stays the largest: never picked unless its whole window is set aside
+    let grams: Vec<u64> = grams
+        .iter()
+        .map(|&g| match g {
+            u64::MAX => g,
+            _ => (g.wrapping_mul(0x9E37_79B9_7F4A_7C15) & !1 & !(1 << 63)) | parity,
+        })
+        .collect();
+    let mut out = Vec::new();
     let mut last = usize::MAX;
     for (s, w) in grams.windows(FRAG_WINDOW).enumerate() {
-        // the rightmost smallest hash of each window
         let i = s + w
             .iter()
             .enumerate()
             .rev()
             .min_by_key(|(_, h)| **h)
             .map_or(0, |(i, _)| i);
-        if i != last {
+        if i != last && grams[i] != u64::MAX {
             last = i;
-            out.push((grams[i] as i64, toks[i].1, toks[i + FRAG_TOKENS - 1].1));
+            out.push((grams[i] as i64, toks[i].1, toks[i + len - 1].1));
         }
     }
     out

@@ -57,7 +57,8 @@ Links are made **by name**, without compiling; each carries a confidence.
 What carto does not see:
 - calls built at run time (`getattr(obj, name)()`, tables filled elsewhere, reflection): kept out of `dead` when
   the name is written somewhere; otherwise give carto a real run's names with `trace <file>` in carto.conf;
-- C/C++ whose macros come from headers outside the repository (the report lists the badly read files);
+- some C/C++ the grammars refuse or that X-macros and `#elif` chains hide (the report lists the badly read
+  files);
 - standard-library names (`push`, `append`...), linked only within their own file.
 
 So:

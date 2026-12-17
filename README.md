@@ -104,10 +104,17 @@ To keep the graph readable, it leaves out what says almost nothing:
 - a call into a module from outside the repository (`json.dumps`, `fmt.Println`);
 - a call from production code into tests.
 
-What no reading without running can see: a call whose target is only known at run time (`getattr(obj, name)()`,
-a table filled from a config, reflection). carto keeps such functions out of `dead` when their name is written
-anywhere (a `weak` link) or built from a prefix (`"on_" + x`); for the rest, give it a `trace` of a real run. The
-report lists the files still misread (C/C++ whose macros come from headers outside the repository).
+Its limits:
+- a call whose target is only known at run time (`getattr(obj, name)()`, a table filled from a config,
+  reflection) cannot be seen without running the code. Such functions stay out of `dead` when their name is
+  written anywhere (a `weak` link) or built from a prefix (`"on_" + x`); for the rest, give carto a `trace`;
+- some C/C++ is still misread, and the report lists those files: constructs the grammars refuse (`enum : int {`
+  without a name, some templates), X-macros defined differently in several headers, preprocessor lines inside a
+  macro's arguments. On a 2,000-file C/C++ repository, 1 file in 7 keeps a few errors;
+- of an `#if`/`#elif`/`#else` chain, only the first and the last branches are read apart;
+- a copied fragment is found from 6 lines, or 8 with its local names changed (and reusing them);
+- a JS/TS import of a module neither declared nor found by two parts of its path, or a Python module found in
+  two places equally near, links by name only.
 
 Languages read: C, C++, Rust, Go, Python, JavaScript, TypeScript/TSX, Java, C#, Bash. Adding a language means
 adding its grammar and query in `src/lang.rs`.

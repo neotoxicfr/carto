@@ -204,3 +204,35 @@ fn bad_config_is_refused() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("line 2") && err.contains("entri"), "{err}");
 }
+
+#[test]
+fn map_focus_ranks_an_area_first() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("focus");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // two separate chains of 60 calls: more than a 1 KB map holds
+    for (file, stem) in [("a.py", "alpha"), ("b.py", "beta")] {
+        let src: String = (0..60)
+            .map(|i| {
+                format!(
+                    "def {stem}_{i}():\n    return {stem}_{}()\n\n",
+                    (i + 1) % 60
+                )
+            })
+            .collect();
+        std::fs::write(root.join(file), src).unwrap();
+    }
+    carto(&root, &["index"]);
+    let a = carto(&root, &["map", "--budget", "1", "--focus", "a.py"]);
+    assert!(a.contains("most central definitions"), "{a}");
+    assert!(a.contains("fn alpha_") && !a.contains("fn beta_"), "{a}");
+    let b = carto(&root, &["map", "--budget", "1", "--focus", "b.py"]);
+    assert!(b.contains("fn beta_") && !b.contains("fn alpha_"), "{b}");
+    // one definition: it and what it calls first
+    let one = carto(&root, &["map", "--budget", "1", "--focus", "beta_7"]);
+    assert!(
+        one.contains("fn beta_7\n") && one.contains("fn beta_8\n"),
+        "{one}"
+    );
+    assert!(a.len() <= 1024 && b.len() <= 1024);
+}

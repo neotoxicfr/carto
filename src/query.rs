@@ -7,7 +7,7 @@ use rayon::prelude::*;
 use rusqlite::{Connection, params};
 
 /// Links trusted by default; `ambiguous` ones only on request.
-const SURE: &str = "('file','dir','unique','ffi','type')";
+pub(crate) const SURE: &str = "('file','dir','unique','ffi','type')";
 
 #[derive(Clone)]
 pub struct Hit {

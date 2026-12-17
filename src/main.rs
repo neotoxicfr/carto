@@ -85,6 +85,10 @@ enum Cmd {
     Dupes,
     /// A condensed text map for an agent's prompt: files, definitions with their line and comment.
     Map {
+        /// Rank around this area first: a file, a folder or a definition (repeatable). The rest of the map stays,
+        /// cut to what matters most to that area.
+        #[arg(long)]
+        focus: Vec<String>,
         /// Only paths under these folders or files (repeatable).
         #[arg(long)]
         scope: Vec<String>,
@@ -272,13 +276,21 @@ fn main() -> anyhow::Result<()> {
             print_hits(&hits);
         }
         Cmd::Map {
+            focus,
             scope,
             tests,
             budget,
         } => {
             print!(
                 "{}",
-                map::render(&db::open_existing(&root)?, &root, &scope, tests, budget)?
+                map::render(
+                    &db::open_existing(&root)?,
+                    &root,
+                    &scope,
+                    tests,
+                    budget,
+                    &focus
+                )?
             );
         }
         Cmd::Report => print!("{}", report::render(&db::open_existing(&root)?)?),

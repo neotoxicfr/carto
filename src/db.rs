@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Bumped whenever the tables, the queries or the link rules change: an older map is dropped and read again.
-const VERSION: i64 = 46;
+const VERSION: i64 = 49;
 
 const SCHEMA: &str = "
 pragma journal_mode = wal;
@@ -73,6 +73,13 @@ pub fn open_existing(root: &Path) -> anyhow::Result<Connection> {
     anyhow::ensure!(
         p.exists(),
         "no map in {}: run `carto index` first",
+        root.display()
+    );
+    // a map from another carto version: say so, rather than wipe it and answer from an empty one
+    let v: i64 = Connection::open(&p)?.query_row("pragma user_version", [], |r| r.get(0))?;
+    anyhow::ensure!(
+        v == VERSION,
+        "the map in {} was made by another carto version: run `carto index` again",
         root.display()
     );
     open(root)

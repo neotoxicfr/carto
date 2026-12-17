@@ -549,7 +549,10 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 end_line: node.end_position().row as u32 + 1,
                 start: node.start_byte(),
                 end: node.end_byte(),
-                test: lang == Lang::Rust && before(src, node, 80).contains("test]"),
+                test: lang == Lang::Rust && {
+                    let a = rust_attrs(src, node);
+                    a.contains("test]") || a.contains("bench]")
+                },
                 ffi: lang == Lang::Rust && kind == "function" && is_rust_ffi(src, node),
                 implicit: is_implicit(lang, src, node),
                 public,
@@ -739,9 +742,23 @@ fn before(src: &[u8], node: Node, n: usize) -> String {
         .into_owned()
 }
 
+/// The attributes and comments right above a Rust item (`#[test]`, `#[ignore = "..."]`, `/// doc`), however many.
+fn rust_attrs(src: &[u8], node: Node) -> String {
+    let mut first = node;
+    while let Some(p) = first.prev_sibling().filter(|p| {
+        matches!(
+            p.kind(),
+            "attribute_item" | "line_comment" | "block_comment"
+        )
+    }) {
+        first = p;
+    }
+    String::from_utf8_lossy(&src[first.start_byte()..node.start_byte()]).into_owned()
+}
+
 /// `extern "C" fn` or `#[no_mangle]`: callable by name from C or C++.
 fn is_rust_ffi(src: &[u8], node: Node) -> bool {
-    head(src, node).contains("extern \"") || before(src, node, 80).contains("no_mangle")
+    head(src, node).contains("extern \"") || rust_attrs(src, node).contains("no_mangle")
 }
 
 /// The names of the methods an interface or a base class declares for others to implement.
@@ -901,6 +918,90 @@ fn jni(head: &str) -> bool {
         .any(|w| w.starts_with("Java_") || w == "JNI_OnLoad" || w == "JNI_OnUnload")
 }
 
+/// An exported Go method on an unexported type (`func (fs *noOpFs) Chown(...)`): outside its package it can only
+/// be called through an interface, often a library's (`afero.Fs`); inside it, by its name, which carto sees.
+fn go_hidden_type_method(src: &[u8], node: Node) -> bool {
+    node.kind() == "method_declaration"
+        && exported(src, node)
+        && node
+            .child_by_field_name("receiver")
+            .and_then(|r| {
+                // the receiver's type name: `(fs *noOpFs)`, `(p provider[T])`
+                let t = String::from_utf8_lossy(&src[r.byte_range()]).into_owned();
+                let t = t.trim_matches(|c| c == '(' || c == ')').trim();
+                let t = t.rsplit([' ', '*']).next()?.split('[').next()?.to_owned();
+                t.chars().next()
+            })
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+/// A JS/TS method of a class that extends or implements a type imported from a package
+/// (`class W extends WidgetType`, `implements ts.LanguageServiceHost`): that package calls it.
+fn from_package_class(src: &[u8], node: Node) -> bool {
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    let Some(class) = node
+        .parent()
+        .filter(|b| b.kind() == "class_body")
+        .and_then(|b| b.parent())
+    else {
+        return false;
+    };
+    let mut c = class.walk();
+    let Some(heritage) = class
+        .children(&mut c)
+        .find(|h| h.kind() == "class_heritage")
+    else {
+        return false;
+    };
+    // the first name of each type it extends or implements: `ts` in `ts.LanguageServiceHost`
+    let named: Vec<String> = text(heritage)
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$' || c == '.'))
+        .filter(|w| !matches!(*w, "extends" | "implements" | ""))
+        .filter_map(|w| w.split('.').next().map(str::to_owned))
+        .collect();
+    // the names this file imports from a package (not `./x`, `../x`, `/x`)
+    let mut root = class;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let mut c = root.walk();
+    root.children(&mut c)
+        .filter(|s| s.kind() == "import_statement")
+        .filter(|s| {
+            s.child_by_field_name("source").is_some_and(|f| {
+                let f = text(f);
+                let f = f.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                !(f.starts_with('.') || f.starts_with('/'))
+            })
+        })
+        .any(|s| {
+            let mut stack = vec![s];
+            while let Some(n) = stack.pop() {
+                if n.kind() == "identifier" && named.contains(&text(n)) {
+                    return true;
+                }
+                if n.kind() != "string" {
+                    let mut c = n.walk();
+                    stack.extend(n.named_children(&mut c));
+                }
+            }
+            false
+        })
+}
+
+/// A Go definition whose name starts with a capital: exported.
+fn exported(src: &[u8], node: Node) -> bool {
+    node.child_by_field_name("name")
+        .is_some_and(|n| src[n.start_byte()].is_ascii_uppercase())
+}
+
+/// A file mage builds (`//go:build mage`): its exported functions are targets run by name.
+fn magefile(src: &[u8]) -> bool {
+    String::from_utf8_lossy(&src[..src.len().min(2000)])
+        .lines()
+        .any(|l| matches!(l.trim(), "//go:build mage" | "// +build mage"))
+}
+
 fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
     match lang {
         // fn in `impl Trait for Type { ... }`
@@ -929,7 +1030,10 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
             // the directive is the line right above the function
             let b = before(src, node, 200);
             let above = b.trim_end().lines().last().unwrap_or("").trim_start();
-            above.starts_with("//export ") || above.starts_with("//go:linkname ")
+            above.starts_with("//export ")
+                || above.starts_with("//go:linkname ")
+                || go_hidden_type_method(src, node)
+                || (node.kind() == "function_declaration" && exported(src, node) && magefile(src))
         }
         // a decorator registers the function with a framework (`@app.route`, `@pytest.fixture`, `@click.command`)
         Lang::Python => node
@@ -970,8 +1074,31 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
         // A named function expression (`return function onClick() {...}`): its name is seen only inside it, the
         // function is a value. A function in an object literal that is returned, passed or exported
         // (`return { onCancel: () => ... }`): reached through that object.
+        // A function stored on another object (`task.onPassword = (cb) => ...`): its owner calls it; not a
+        // `prototype` method nor an export, which are called by name. A method with a decorator that takes
+        // arguments (`@command('git.fetch')`, `@HostListener('click')`): registered by it.
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
             node.kind() == "function_expression"
+                || (node.kind() == "assignment_expression"
+                    && node
+                        .child_by_field_name("left")
+                        .and_then(|l| l.child_by_field_name("object"))
+                        .is_some_and(|o| {
+                            let t = String::from_utf8_lossy(&src[o.byte_range()]);
+                            !(t.ends_with("prototype") || t == "exports" || t == "module.exports")
+                        }))
+                || (node.kind() == "method_definition" && from_package_class(src, node))
+                || (node.kind() == "method_definition" && {
+                    let mut p = node.prev_named_sibling();
+                    let mut called = false;
+                    while let Some(d) = p.filter(|d| d.kind() == "decorator") {
+                        called |= d
+                            .named_child(0)
+                            .is_some_and(|c| c.kind() == "call_expression");
+                        p = d.prev_named_sibling();
+                    }
+                    called
+                })
                 || (matches!(node.kind(), "pair" | "method_definition")
                     && node
                         .parent()
@@ -1404,6 +1531,17 @@ mod tests {
         assert_eq!(rust_imports(src.as_bytes()), ["alpha", "beta", "gamma"]);
     }
 
+    #[test]
+    fn qt_headers() {
+        let src = "QT_BEGIN_NAMESPACE\nclass QMenu;\nQT_END_NAMESPACE\nclass Dialog : public QDialog\n{\n    Q_OBJECT\n    Q_PROPERTY(int size READ size NOTIFY sizeChanged)\n\npublic:\n    int size() const;\n\npublic Q_SLOTS:\n    void done(int r);\n\nQ_SIGNALS:\n    void sizeChanged();\n\nprivate Q_SLOTS:\n    void on_ok_clicked() { Q_EMIT sizeChanged(); QMetaObject::invokeMethod(this, \"done\", Q_ARG(QMap<int, int>, m), Q_ARG(int, 1)); }\n};\n";
+        let blank = crate::macros::Blank::new(std::iter::empty(), &[]);
+        let out = blank.apply(src.as_bytes()).unwrap();
+        let p = run(Lang::Cpp, std::str::from_utf8(&out).unwrap());
+        assert_eq!(p.errors, 0);
+        let names: Vec<&str> = p.syms.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"on_ok_clicked"), "{names:?}");
+    }
+
     fn run(lang: Lang, src: &str) -> Parsed {
         parse(
             lang,
@@ -1503,6 +1641,20 @@ mod tests {
         let get = |n: &str| p.syms.iter().find(|s| s.name == n).unwrap().clone();
         assert!(get("drop").implicit && !get("own").implicit);
         assert!(get("alone").test);
+        let p = run(
+            Lang::Rust,
+            "#[test]
+#[ignore = \"a long reason why this one is slow on a laptop, kept for later\"]
+#[allow(clippy::x)]
+/// what it checks, at length, so that the attribute is far above the function
+fn far() {}
+fn next() {}
+#[bench]
+fn speed(b: &mut Bencher) {}
+",
+        );
+        let get = |n: &str| p.syms.iter().find(|s| s.name == n).unwrap().clone();
+        assert!(get("far").test && !get("next").test && get("speed").test);
         let p = run(
             Lang::Cpp,
             "struct B : A {\n  void f() override {}\n  void g() {}\n};\n",

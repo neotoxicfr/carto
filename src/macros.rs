@@ -33,6 +33,33 @@ const PRESET: &[&str] = &[
     "JNICALL",
     "CL_API_ENTRY",
     "CL_API_CALL",
+    // Qt: `Q_OBJECT`, `public Q_SLOTS:`, `Q_EMIT changed();`; `Q_SIGNALS:` reads as `public:`
+    "Q_OBJECT",
+    "Q_GADGET",
+    "Q_SLOTS",
+    "Q_SIGNALS",
+    "Q_EMIT",
+    "Q_INVOKABLE",
+    "Q_ARG",
+    "Q_RETURN_ARG",
+    "QT_BEGIN_NAMESPACE",
+    "QT_END_NAMESPACE",
+];
+
+/// Qt declarations inside a class, blanked with their `( ... )`: `Q_PROPERTY(int x READ x)`.
+const QT_ARGS: &[&str] = &[
+    "Q_PROPERTY",
+    "Q_ENUM",
+    "Q_ENUMS",
+    "Q_FLAG",
+    "Q_CLASSINFO",
+    "Q_INTERFACES",
+    "Q_PLUGIN_METADATA",
+    "Q_DISABLE_COPY",
+    "Q_DISABLE_COPY_MOVE",
+    "Q_DECLARE_METATYPE",
+    "Q_DECLARE_PRIVATE",
+    "Q_DECLARE_PUBLIC",
 ];
 
 /// Words an attribute-only `#define` body may hold.
@@ -104,6 +131,7 @@ impl Blank {
         names.extend(
             GNU.iter()
                 .chain(TYPEOF)
+                .chain(QT_ARGS)
                 .map(|n| (n.as_bytes().to_vec(), true)),
         );
         let mut list: Vec<String> = names
@@ -175,6 +203,28 @@ impl Blank {
                 }
             }
             out[start..i].fill(b' ');
+            if &src[start..i] == b"Q_SIGNALS" {
+                out[start..start + 6].copy_from_slice(b"public");
+            }
+            // `Q_ARG(bool, done)`: a type, then a value; the value stays, in parentheses
+            if matches!(&src[start..i], b"Q_ARG" | b"Q_RETURN_ARG") && src.get(i) == Some(&b'(') {
+                let mut depth = 0;
+                let mut j = i + 1;
+                while j < src.len() && !(depth == 0 && matches!(src[j], b',' | b')')) {
+                    match src[j] {
+                        b'(' | b'<' => depth += 1,
+                        b')' | b'>' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if src.get(j) == Some(&b',') {
+                    out[i + 1..=j]
+                        .iter_mut()
+                        .filter(|c| **c != b'\n')
+                        .for_each(|c| *c = b' ');
+                }
+            }
             // `__typeof__(x)`, a type the C grammar does not know: read as a pointer
             if TYPEOF.iter().any(|g| g.as_bytes() == &src[start..i]) {
                 out[start..start + 5].copy_from_slice(b"void*");
@@ -432,22 +482,32 @@ struct Macro {
 
 impl Expander {
     pub fn new<'a>(defines: impl Iterator<Item = &'a [u8]>, conf: &[String]) -> Expander {
-        let mut seen: HashMap<String, Option<(Vec<String>, bool, String)>> = HashMap::new();
+        let mut all: HashMap<String, Vec<(Vec<String>, bool, String)>> = HashMap::new();
         for src in defines {
             for (name, params, variadic, body) in function_defines(src) {
-                let def = Some((params, variadic, body));
-                match seen.get(&name) {
-                    None => {
-                        seen.insert(name, def);
-                    }
-                    // defined twice, otherwise: which one applies is the preprocessor's to tell
-                    Some(old) if *old != def => {
-                        seen.insert(name, None);
-                    }
-                    Some(_) => {}
+                let defs = all.entry(name).or_default();
+                let def = (params, variadic, body);
+                if !defs.contains(&def) {
+                    defs.push(def);
                 }
             }
         }
+        // defined twice, otherwise: which one applies is the preprocessor's to tell; unless every definition is
+        // empty or a compiler attribute (`GUARDED_BY(x)` for clang, empty elsewhere): then it is nothing
+        let seen: HashMap<String, Option<(Vec<String>, bool, String)>> = all
+            .into_iter()
+            .map(|(name, mut defs)| {
+                let def = match defs.len() {
+                    1 => defs.pop(),
+                    _ if defs.iter().all(|(_, _, b)| decoration(b)) => {
+                        let (params, variadic, _) = defs.swap_remove(0);
+                        Some((params, variadic, String::new()))
+                    }
+                    _ => None,
+                };
+                (name, def)
+            })
+            .collect();
         let defs: HashMap<String, Macro> = seen
             .into_iter()
             .filter(|(n, _)| !conf.contains(n))
@@ -919,6 +979,53 @@ fn continues(b: &[u8], at: usize) -> bool {
     end > 0 && b[end - 1] == b'\\'
 }
 
+/// A macro body that says nothing to a reader of the code: empty, or compiler attributes only.
+fn decoration(body: &str) -> bool {
+    let mut rest = body.trim();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("[[") {
+            match r.find("]]") {
+                Some(e) => {
+                    rest = r[e + 2..].trim_start();
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        let Some(open) = ["__attribute__", "__declspec"]
+            .iter()
+            .find_map(|w| rest.strip_prefix(w))
+            .map(|r| r.trim_start())
+        else {
+            return false;
+        };
+        // the attribute's parentheses or brackets
+        let (o, c) = if open.starts_with('(') {
+            (b'(', b')')
+        } else {
+            (b'[', b']')
+        };
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, &b) in open.as_bytes().iter().enumerate() {
+            if b == o {
+                depth += 1;
+            } else if b == c {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(i + 1);
+                    break;
+                }
+            }
+        }
+        match end {
+            Some(e) => rest = open[e..].trim_start(),
+            None => return false,
+        }
+    }
+    true
+}
+
 fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
@@ -1155,6 +1262,32 @@ mod tests {
         assert_eq!(
             out(s),
             "void TEST_CASE() {\n  if (SUBCASE(\"s\")) {\n    run();\n  }\n}\n\nint x = MAX(1, 2);\n"
+        );
+    }
+
+    #[test]
+    fn attribute_or_nothing() {
+        assert!(super::decoration("") && super::decoration("__attribute__((guarded_by(x)))"));
+        assert!(super::decoration("[[nodiscard]] __declspec(dllexport)"));
+        assert!(!super::decoration("__attribute__((x)) int") && !super::decoration("f(x)"));
+        let h = b"#ifdef __clang__
+#define GUARDED_BY(x) __attribute__((guarded_by(x)))
+#else
+#define GUARDED_BY(x)
+#endif
+";
+        let e = Expander::new(std::iter::once(&h[..]), &[]);
+        let out = String::from_utf8(
+            e.apply(
+                b"int n GUARDED_BY(cs);
+",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.split_whitespace().collect::<Vec<_>>(),
+            ["int", "n", ";"]
         );
     }
 

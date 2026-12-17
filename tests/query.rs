@@ -615,6 +615,19 @@ fn frameworks_call_what_they_mark() {
         dead.contains("unusedOld") && dead.contains("UnusedLegacy"),
         "{dead}"
     );
+    assert!(
+        [
+            "unusedPlain",
+            "unusedProto",
+            "unusedCached",
+            "unusedHelper",
+            "UnusedExported",
+            "unusedOwn"
+        ]
+        .iter()
+        .all(|n| dead.contains(n)),
+        "{dead}"
+    );
     for alive in [
         "thing",                  // @Bean
         "isHandler",              // @Override: the base class calls it
@@ -626,8 +639,15 @@ fn frameworks_call_what_they_mark() {
         "registered",             // passed through casts
         "onCancel",               // in an object the function returns
         "onDone",
-        "onClickInner", // a named function used as a value
-        "holdReady",    // jquery-1.7.2.js: a library's copy, not read
+        "onClickInner",  // a named function used as a value
+        "holdReady",     // jquery-1.7.2.js: a library's copy, not read
+        "fetchAll",      // @command(...): registered by its decorator
+        "onPassword",    // stored on an object that calls it
+        "setUp",         // the test runner calls it
+        "Chown",         // an exported method of an unexported Go type: through an interface
+        "Build",         // a mage target
+        "toDOM",         // a method of a class that extends a package's class
+        "getScriptKind", // ... or implements a package's interface
     ] {
         assert!(!dead.contains(alive), "{alive} listed dead: {dead}");
     } // JavaScript with Flow types, read with the TypeScript grammar
@@ -636,4 +656,23 @@ fn frameworks_call_what_they_mark() {
         "web/js/typed.js:3  typed  (file)
 "
     );
+}
+
+#[test]
+fn a_map_from_another_version_is_kept_and_named() {
+    let root = fixture("alias", "version");
+    carto(&root, &["index"]);
+    db(&root).execute_batch("pragma user_version = 1").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_carto"))
+        .arg("-C")
+        .arg(&root)
+        .args(["dead"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another carto version"));
+    // still there for a later `carto index` to update
+    assert!(root.join(".carto/graph.db").exists());
+    carto(&root, &["index"]);
+    carto(&root, &["dead"]);
 }

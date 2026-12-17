@@ -844,6 +844,11 @@ fn plausible(name: &str) -> bool {
             | "Error" | "String" | "Unwrap" | "Is" | "As" | "ServeHTTP" | "Read" | "Write" | "Close"
             | "Len" | "Less" | "Swap" | "Format" | "MarshalJSON" | "UnmarshalJSON" | "MarshalYAML"
             | "UnmarshalYAML" | "MarshalText" | "UnmarshalText" | "Scan" | "Value"
+            // test fixtures the runner calls (unittest, JUnit 3, pytest)
+            | "setUp" | "tearDown" | "setUpClass" | "tearDownClass" | "setUpModule"
+            | "tearDownModule" | "asyncSetUp" | "asyncTearDown" | "setup_method"
+            | "teardown_method" | "setup_class" | "teardown_class" | "setup_module"
+            | "teardown_module" | "setup_function" | "teardown_function"
     );
     // `_Init_thread_header`: reserved names, called by the compiler or the C runtime
     let reserved = name.starts_with('_') && name[1..].starts_with(|c: char| c.is_ascii_uppercase());

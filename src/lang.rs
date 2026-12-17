@@ -68,6 +68,8 @@ const CALLBACK_C: &str = r#"
 (init_declarator declarator: (pointer_declarator declarator: (identifier) @local))
 (declaration declarator: (identifier) @local)
 (array_declarator declarator: (identifier) @local)
+(enumerator name: (identifier) @local)
+(preproc_def name: (identifier) @local)
 (argument_list (identifier) @name) @reference.callback
 (argument_list (pointer_expression argument: (identifier) @name)) @reference.callback
 (initializer_list (identifier) @name) @reference.callback

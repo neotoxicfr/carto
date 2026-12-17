@@ -107,6 +107,10 @@ fn functions_passed_as_values_and_self_calls() {
     let one = |k: &str, c: &str| vec![(k.to_owned(), c.to_owned())];
     assert_eq!(links("start_worker", "worker"), one("callback", "file")); // thread entry
     assert!(links("start_worker", "count").is_empty()); // a variable, not a function
+    // an enum value and a macro passed as arguments are not the functions of the same name in other.c
+    assert!(links("io_sync", "SYNC").is_empty());
+    assert!(links("io_sync", "LIMIT").is_empty());
+    assert_eq!(links("io_sync", "worker"), one("callback", "file"));
     assert_eq!(links("run_all", "double"), one("callback", "file")); // .map(double)
     // self.bump() is Acc's bump, not Other's
     let bump: Vec<i64> = c

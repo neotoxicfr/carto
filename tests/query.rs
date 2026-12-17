@@ -100,6 +100,8 @@ fn renamed_and_near_copies() {
         renamed.contains("total_price") && renamed.contains("total_cost"),
         "{d}"
     );
+    // different closures: not the same code with names changed
+    assert!(!renamed.contains("onStart"), "{d}");
     let near = d.split("families of near copies").nth(1).unwrap();
     assert!(near.contains("total_weight"), "{d}");
 }

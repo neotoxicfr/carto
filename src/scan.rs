@@ -223,9 +223,12 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
             out.refs.last_mut().unwrap().src = Some(node.start_byte());
         }
     }
-    // a callback named like a variable or parameter of this file is most likely that variable
-    out.refs
-        .retain(|r| r.kind != "callback" || !locals.contains(r.name.as_bytes()));
+    // a callback named like a variable or parameter of this file is most likely that variable, and one in capitals
+    // (`SYNC`, `MAX_LEN`) a constant or an enum value
+    let constant = |n: &str| !n.bytes().any(|b| b.is_ascii_lowercase());
+    out.refs.retain(|r| {
+        r.kind != "callback" || !(locals.contains(r.name.as_bytes()) || constant(&r.name))
+    });
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
     if lang == Lang::Rust {
@@ -409,10 +412,12 @@ fn shape(node: Node) -> (Option<String>, Option<Vec<u8>>) {
         let n = c.node();
         let kind = n.kind();
         let leaf = n.child_count() == 0;
-        let value = kind.contains("literal")
-            || kind.contains("string")
-            || kind.contains("number")
-            || kind == "char";
+        // a closure or a struct literal (`func_literal`, `composite_literal`) is code to compare, not a value
+        let value =
+            (kind.contains("literal") && !kind.starts_with("func") && !kind.starts_with("compo"))
+                || kind.contains("string")
+                || kind.contains("number")
+                || kind == "char";
         if kind.contains("comment") {
         } else if value {
             toks.push("$L");

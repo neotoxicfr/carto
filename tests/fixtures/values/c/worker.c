@@ -14,3 +14,12 @@ struct ops {
 };
 
 struct ops table = {on_read};
+
+enum fault { NONE, SYNC };
+#define LIMIT 4
+
+static int refuse(int f) { return f == SYNC; }
+
+int io_sync(void) {
+    return refuse(SYNC) + spawn(worker, LIMIT);
+}

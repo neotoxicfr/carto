@@ -26,7 +26,7 @@ makes them noisy on a large multi-language repository.
 Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.7.1
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.7.2
 ```
 
 Then, at the root of a repository:

@@ -236,3 +236,62 @@ fn map_focus_ranks_an_area_first() {
     );
     assert!(a.len() <= 1024 && b.len() <= 1024);
 }
+
+#[test]
+fn outline_json_and_since() {
+    let root = fixture("entries", "since");
+    carto(&root, &["index"]);
+    let o = carto(&root, &["outline", "app.py"]);
+    assert!(o.starts_with("py/app.py ("), "{o}");
+    assert!(
+        o.contains("  9 function build_rows (1 callers)\n      calls fetch_rows"),
+        "{o}"
+    );
+    let j: serde_json::Value =
+        serde_json::from_str(&carto(&root, &["outline", "py/app.py", "--json"])).unwrap();
+    assert_eq!(j["definitions"][1]["name"], "build_rows");
+    assert_eq!(j["definitions"][1]["calls"][0], "fetch_rows");
+    let c: serde_json::Value =
+        serde_json::from_str(&carto(&root, &["--json", "callers", "fetch_rows"])).unwrap();
+    assert_eq!(c[0]["name"], "build_rows");
+
+    // a change since a commit: the definitions it touches, then what depends on them
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            // a throwaway repository: none of the machine's own commit hooks
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "core.hooksPath=.no-hooks",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let app = root.join("py/app.py");
+    let src = std::fs::read_to_string(&app)
+        .unwrap()
+        .replace("return [1, 2]", "return [1, 2, 3]");
+    std::fs::write(&app, src).unwrap();
+    carto(&root, &["index"]);
+    let i = carto(&root, &["impact", "--since", "HEAD"]);
+    assert!(i.starts_with("1 definitions changed since HEAD"), "{i}");
+    assert!(i.contains("build_rows") && i.contains("run_report"), "{i}");
+    let bad = std::process::Command::new(env!("CARGO_BIN_EXE_carto"))
+        .args(["-C", root.to_str().unwrap(), "impact", "--since", "nope"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("git diff nope failed"));
+}

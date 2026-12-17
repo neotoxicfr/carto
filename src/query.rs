@@ -322,6 +322,119 @@ fn mentions(
     Ok(out)
 }
 
+pub struct OutlineDef {
+    pub line: i64,
+    pub kind: String,
+    pub name: String,
+    pub owner: Option<String>,
+    pub doc: Option<String>,
+    pub callers: i64,
+    pub calls: Vec<String>,
+}
+
+/// One file's definitions, each with its comment, how many call it and what it calls (sure links).
+pub fn outline(
+    db: &Connection,
+    root: &Path,
+    target: &str,
+) -> anyhow::Result<(String, i64, String, Vec<OutlineDef>)> {
+    let target = target.trim_start_matches("./").replace('\\', "/");
+    let (id, path, lines, lang): (i64, String, i64, String) = db
+        .query_row(
+            "select id, path, lines, lang from files where path = ?1 or path like '%/' || ?1 order by length(path) limit 1",
+            [&target],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| anyhow::anyhow!("no file {target} in the map"))?;
+    let text = std::fs::read(root.join(&path)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let src: Vec<&str> = text.lines().collect();
+    let mut q = db.prepare(&format!(
+        "select s.id, s.line, s.kind, s.name, s.owner, \
+         (select count(distinct coalesce(e.src, -e.src_file)) from edges e where e.dst = s.id and e.conf in {SURE}) \
+         from symbols s where s.file = ?1 and s.kind != 'foreign' order by s.line"
+    ))?;
+    let mut calls = db.prepare(&format!(
+        "select distinct d.name from edges e join symbols d on d.id = e.dst where e.src = ?1 and e.conf in {SURE} \
+         order by d.name"
+    ))?;
+    let mut out = Vec::new();
+    let rows: Vec<(i64, i64, String, String, Option<String>, i64)> = q
+        .query_map([id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    for (sid, line, kind, name, owner, callers) in rows {
+        out.push(OutlineDef {
+            line,
+            doc: crate::map::doc(&src, line as usize),
+            kind,
+            name,
+            owner,
+            callers,
+            calls: calls
+                .query_map([sid], |r| r.get(0))?
+                .collect::<Result<_, _>>()?,
+        });
+    }
+    Ok((path, lines, lang, out))
+}
+
+/// The definitions a change since `rev` touches: lines `git diff` reports, working tree included.
+pub fn changed_since(db: &Connection, root: &Path, rev: &str) -> anyhow::Result<Vec<i64>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "diff",
+            "--relative",
+            "--no-color",
+            "--no-ext-diff",
+            "-U0",
+            rev,
+            "--",
+        ])
+        .output()
+        .map_err(|e| anyhow::anyhow!("git could not run: {e}"))?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git diff {rev} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let mut q = db.prepare(
+        "select s.id from symbols s join files f on f.id = s.file where f.path = ?1 and s.kind != 'foreign' \
+         and s.line <= ?3 and s.end_line >= ?2",
+    )?;
+    let mut ids = Vec::new();
+    let mut file: Option<String> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix("+++ ") {
+            file = p.strip_prefix("b/").map(str::to_owned);
+        } else if let (Some(f), Some(h)) = (&file, line.strip_prefix("@@ ")) {
+            // `@@ -a,b +c,d @@`: lines c to c+d-1 of the new file; d = 0, a removal after line c
+            let Some(new) = h.split(' ').find_map(|t| t.strip_prefix('+')) else {
+                continue;
+            };
+            let (start, len) = new.split_once(',').unwrap_or((new, "1"));
+            let (start, len): (i64, i64) = (start.parse()?, len.parse()?);
+            let end = start + len.max(1) - 1;
+            for id in q.query_map(params![f, start, end], |r| r.get::<_, i64>(0))? {
+                ids.push(id?);
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 /// Per file: how many of `syms` it holds, most first.
 pub fn by_file(db: &Connection, syms: &HashMap<i64, u32>) -> anyhow::Result<Vec<(String, usize)>> {
     let mut q =

@@ -37,7 +37,7 @@ fn short(kind: &str) -> &str {
 }
 
 /// The first line of the comment right above `line` (1-based), or of a Python docstring right below it.
-fn doc(lines: &[&str], line: usize) -> Option<String> {
+pub(crate) fn doc(lines: &[&str], line: usize) -> Option<String> {
     let mut i = line.checked_sub(2)?;
     let mut first = None;
     loop {

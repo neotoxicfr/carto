@@ -22,6 +22,9 @@ struct Cli {
     /// The repository to map (default: the current folder).
     #[arg(long, short = 'C', global = true, default_value = ".")]
     root: PathBuf,
+    /// JSON output, for scripts and agents (callers, callees, impact, reach, why, dead, dupes, outline).
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -48,9 +51,14 @@ enum Cmd {
         #[arg(long)]
         loose: bool,
     },
-    /// What a change to it can reach: its callers, their callers, up to --depth.
+    /// What a change to it can reach: its callers, their callers, up to --depth. With --since, what changed since
+    /// a git revision (working tree included) is the target.
     Impact {
-        target: String,
+        #[arg(required_unless_present = "since")]
+        target: Option<String>,
+        /// A git revision (`main`, `HEAD~3`): the definitions changed since then.
+        #[arg(long, conflicts_with = "target")]
+        since: Option<String>,
         #[arg(long, default_value_t = 3)]
         depth: u32,
         #[arg(long)]
@@ -75,6 +83,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         min: u32,
     },
+    /// One file's definitions: line, comment, how many call it, what it calls.
+    Outline { file: String },
     /// Why a definition is live (the chain of calls from an entry point) or listed as dead.
     Why {
         target: String,
@@ -106,6 +116,18 @@ enum Cmd {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+}
+
+fn hits_json(hits: &[query::Hit]) -> serde_json::Value {
+    hits.iter()
+        .map(
+            |h| serde_json::json!({"path": h.path, "line": h.line, "name": h.name, "conf": h.conf}),
+        )
+        .collect()
+}
+
+fn print_json(v: &serde_json::Value) {
+    println!("{v:#}");
 }
 
 fn print_hits(hits: &[query::Hit]) {
@@ -143,6 +165,24 @@ fn loose_note(seen: usize, sure: &Option<std::collections::HashMap<i64, u32>>) -
         ),
         None => String::new(),
     }
+}
+
+fn reached_json(
+    db: &rusqlite::Connection,
+    seen: &std::collections::HashMap<i64, u32>,
+    sure: &Option<std::collections::HashMap<i64, u32>>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut v: Vec<_> = seen
+        .iter()
+        .map(|(&id, &d)| Ok((query::describe(db, id)?, d, id)))
+        .collect::<anyhow::Result<_>>()?;
+    v.sort();
+    Ok(v.into_iter()
+        .map(|((path, line, name), d, id)| {
+            let uncertain = sure.as_ref().is_some_and(|s| !s.contains_key(&id));
+            serde_json::json!({"path": path, "line": line, "name": name, "depth": d, "uncertain": uncertain})
+        })
+        .collect())
 }
 
 fn print_reached(
@@ -183,6 +223,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
     let cfg = config::load(&root)?;
+    let incoming = matches!(cli.cmd, Cmd::Callers { .. });
     match cli.cmd {
         Cmd::Index { exclude } => {
             let t = std::time::Instant::now();
@@ -201,27 +242,81 @@ fn main() -> anyhow::Result<()> {
                 println!("  {lang:<11} {files:>6} files {lines:>9} lines {syms:>7} definitions");
             }
         }
-        Cmd::Callers { target, loose } => print_hits(&query::neighbours(
-            &db::open_existing(&root)?,
-            &target,
-            true,
-            loose,
-        )?),
-        Cmd::Callees { target, loose } => print_hits(&query::neighbours(
-            &db::open_existing(&root)?,
-            &target,
-            false,
-            loose,
-        )?),
+        Cmd::Callers { target, loose } | Cmd::Callees { target, loose } => {
+            let hits = query::neighbours(&db::open_existing(&root)?, &target, incoming, loose)?;
+            if cli.json {
+                print_json(&hits_json(&hits));
+            } else {
+                print_hits(&hits);
+            }
+        }
+        Cmd::Outline { file } => {
+            let (path, lines, lang, defs) =
+                query::outline(&db::open_existing(&root)?, &root, &file)?;
+            if cli.json {
+                let defs: Vec<_> = defs
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({"line": d.line, "kind": d.kind, "name": d.name, "owner": d.owner,
+                            "doc": d.doc, "callers": d.callers, "calls": d.calls})
+                    })
+                    .collect();
+                print_json(
+                    &serde_json::json!({"path": path, "lines": lines, "lang": lang, "definitions": defs}),
+                );
+            } else {
+                println!("{path} ({lines} lines, {lang})");
+                for d in &defs {
+                    let owner = d
+                        .owner
+                        .as_deref()
+                        .map(|o| format!("{o}::"))
+                        .unwrap_or_default();
+                    let doc = d
+                        .doc
+                        .as_deref()
+                        .map(|c| format!(" — {c}"))
+                        .unwrap_or_default();
+                    println!(
+                        "  {} {} {owner}{} ({} callers){doc}",
+                        d.line, d.kind, d.name, d.callers
+                    );
+                    if !d.calls.is_empty() {
+                        println!("      calls {}", d.calls.join(", "));
+                    }
+                }
+            }
+        }
         Cmd::Impact {
             target,
+            since,
             depth,
             loose,
         } => {
             let db = db::open_existing(&root)?;
-            let start = query::resolve_target(&db, &target)?;
+            let start = match (&target, &since) {
+                (Some(t), _) => query::resolve_target(&db, t)?,
+                (None, Some(rev)) => query::changed_since(&db, &root, rev)?,
+                (None, None) => unreachable!("clap requires one"),
+            };
             let seen = query::walk(&db, &start, false, depth, loose)?;
             let sure = uncertain(&db, &start, false, depth, loose)?;
+            if cli.json {
+                let changed: Vec<_> = start
+                    .iter()
+                    .map(|&id| {
+                        query::describe(&db, id)
+                            .map(|(p, l, n)| serde_json::json!({"path": p, "line": l, "name": n}))
+                    })
+                    .collect::<anyhow::Result<_>>()?;
+                print_json(
+                    &serde_json::json!({"targets": changed, "affected": reached_json(&db, &seen, &sure)?}),
+                );
+                return Ok(());
+            }
+            if let Some(rev) = &since {
+                println!("{} definitions changed since {rev}", start.len());
+            }
             println!(
                 "{} symbols in {} files can be affected (depth {depth}){}",
                 seen.len() - start.len(),
@@ -254,6 +349,13 @@ fn main() -> anyhow::Result<()> {
             }
             let seen = query::walk(&db, &start, true, depth, loose)?;
             let sure = uncertain(&db, &start, true, depth, loose)?;
+            if cli.json {
+                print_json(
+                    &serde_json::json!({"roots": start.len(), "missing": missing,
+                    "reached": reached_json(&db, &seen, &sure)?}),
+                );
+                return Ok(());
+            }
             println!(
                 "{} roots reach {} symbols (depth {depth}){}",
                 start.len(),
@@ -263,12 +365,21 @@ fn main() -> anyhow::Result<()> {
             print_reached(&db, &seen, list, &sure)?;
         }
         Cmd::Why { target, loose } => {
-            for l in query::why(&db::open_existing(&root)?, &root, &cfg, &target, loose)? {
-                println!("{l}");
+            let lines = query::why(&db::open_existing(&root)?, &root, &cfg, &target, loose)?;
+            if cli.json {
+                print_json(&serde_json::json!({"target": target, "lines": lines}));
+            } else {
+                for l in lines {
+                    println!("{l}");
+                }
             }
         }
         Cmd::Dead { min } => {
             let hits = query::dead(&db::open_existing(&root)?, &root, &cfg, min)?;
+            if cli.json {
+                print_json(&hits_json(&hits));
+                return Ok(());
+            }
             println!(
                 "{} dead-code leads (to verify: reflection, callbacks, exports, macros can hide a use)",
                 hits.len()
@@ -306,6 +417,20 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Dupes => {
             let d = query::dupes(&db::open_existing(&root)?)?;
+            if cli.json {
+                let groups =
+                    |g: &[Vec<query::Hit>]| g.iter().map(|h| hits_json(h)).collect::<Vec<_>>();
+                let near: Vec<_> = d
+                    .near
+                    .iter()
+                    .map(|(g, pct)| serde_json::json!({"similarity": pct, "members": hits_json(g)}))
+                    .collect();
+                print_json(
+                    &serde_json::json!({"identical": groups(&d.exact), "renamed": groups(&d.renamed),
+                    "near": near}),
+                );
+                return Ok(());
+            }
             println!("{} groups of identical functions", d.exact.len());
             for g in &d.exact {
                 println!();

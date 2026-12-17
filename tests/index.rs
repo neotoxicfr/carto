@@ -124,9 +124,14 @@ fn functions_passed_as_values_and_self_calls() {
     assert_eq!(links("go", "step"), one("method", "type"));
     let dead = carto(&root, &["dead"]);
     for used in ["worker", "on_read", "double", "loop", "boot", "stage_fetch"] {
-        assert!(
-            !dead.contains(&format!("  {used}  ")),
-            "{used} listed as dead:\n{dead}"
-        );
+        // linked: never a lead without links (worker is only called by start_worker, itself unused here)
+        let lead = dead
+            .lines()
+            .any(|l| l.contains(&format!("  {used}  ")) && !l.contains("dead code"));
+        assert!(!lead, "{used} listed as dead:\n{dead}");
     }
+    assert!(
+        dead.contains("  worker  (100 %, 3 lines, only called by dead code)"),
+        "{dead}"
+    );
 }

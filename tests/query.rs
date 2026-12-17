@@ -105,3 +105,78 @@ fn renamed_and_near_copies() {
     let near = d.split("families of near copies").nth(1).unwrap();
     assert!(near.contains("total_weight"), "{d}");
 }
+
+#[test]
+fn config_scores_and_why() {
+    let root = fixture("entries", "why");
+    carto(&root, &["index"]);
+    let dead = carto(&root, &["dead"]);
+    // vendor/ is excluded by carto.conf, stage_* is an entry, decorated, cgo-exported and constructor functions
+    // are called from outside, a name written in notes.md is not a lead
+    for gone in [
+        "vendored_unused",
+        "stage_fetch",
+        "run_report",
+        "goCallback",
+        "boot_early",
+        "told_about",
+    ] {
+        assert!(!dead.contains(gone), "{gone}: {dead}");
+    }
+    assert!(dead.contains("py/app.py:33  forgotten  (100 %"), "{dead}");
+    assert!(dead.contains("c/boot.c:4  c_forgotten  (100 %"), "{dead}");
+    // a public API scores lower: callers may live outside the repository
+    assert!(
+        dead.contains("rs/src/lib.rs:1  api_unused  (70 %"),
+        "{dead}"
+    );
+    assert!(dead.contains("go/hooks.go:10  Unused  (70 %"), "{dead}");
+    assert!(
+        dead.contains("rs/src/lib.rs:5  private_unused  (100 %"),
+        "{dead}"
+    );
+    assert!(!carto(&root, &["dead", "--min", "80"]).contains("api_unused"));
+    // what only forgotten() leads to is dead too; a cycle nobody enters is not reported (could be an unseen entry)
+    assert!(!dead.contains("cycle_a"), "{dead}");
+    assert!(
+        dead.contains("lonely_a  (100 %, 2 lines, only called by dead code)"),
+        "{dead}"
+    );
+    assert!(
+        dead.contains("lonely_b  (100 %, 2 lines, only called by dead code)"),
+        "{dead}"
+    );
+    assert!(!dead.contains("orphan_helper"), "{dead}");
+
+    let live = carto(&root, &["why", "fetch_rows"]);
+    assert!(live.contains("live: reached from run_report"), "{live}");
+    assert!(live.contains("py/app.py:9  build_rows"), "{live}");
+    let entry = carto(&root, &["why", "orphan_helper"]);
+    assert!(
+        entry.contains("reached from stage_fetch (an `entry` of carto.conf)"),
+        "{entry}"
+    );
+    let group = carto(&root, &["why", "lonely_a"]);
+    assert!(group.contains("unknown: 1 functions lead to it"), "{group}");
+    let dead_one = carto(&root, &["why", "forgotten"]);
+    assert!(dead_one.contains("dead lead: no link"), "{dead_one}");
+    let named = carto(&root, &["why", "told_about"]);
+    assert!(named.contains("notes.md:1"), "{named}");
+
+    // reach without a file starts from carto.conf's entries
+    let reach = carto(&root, &["reach", "--list"]);
+    assert!(reach.starts_with("1 roots reach 2 symbols"), "{reach}");
+}
+
+#[test]
+fn bad_config_is_refused() {
+    let root = fixture("entries", "badconf");
+    std::fs::write(root.join("carto.conf"), "exclude a/\nentri x\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_carto"))
+        .args(["-C", root.to_str().unwrap(), "index"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("line 2") && err.contains("entri"), "{err}");
+}

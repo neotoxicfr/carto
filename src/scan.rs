@@ -25,6 +25,8 @@ pub struct Sym {
     pub ffi: bool,
     /// Called by the language without its name being written: a Rust trait impl's method, an `override`.
     pub implicit: bool,
+    /// Part of a public API: Rust `pub`, Go capitalised name, JS/TS `export`, Java/C# `public`.
+    pub public: bool,
     /// The type a method belongs to (`impl Foo`, `class Foo`, `Foo::bar`).
     pub owner: Option<String>,
     /// Hash of the body without whitespace and without the name, for functions of 5 lines or more.
@@ -196,6 +198,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
             };
             // under 10 lines, near copies are mostly the same idiom (a `match` to a name, a getter)
             let sig = sig.filter(|_| lines >= 10);
+            let public = is_public(lang, src, node, &text);
             out.syms.push(Sym {
                 name: text,
                 kind: kind.to_owned(),
@@ -206,6 +209,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 test: lang == Lang::Rust && before(src, node, 80).contains("test]"),
                 ffi: lang == Lang::Rust && kind == "function" && is_rust_ffi(src, node),
                 implicit: is_implicit(lang, src, node),
+                public,
                 owner: owner(src, node),
                 body,
                 shape,
@@ -386,7 +390,38 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
             .parent()
             .and_then(|b| b.parent())
             .is_some_and(|i| i.kind() == "impl_item" && i.child_by_field_name("trait").is_some()),
-        Lang::Cpp | Lang::CSharp => head(src, node).contains("override"),
+        Lang::Cpp | Lang::CSharp => {
+            let h = head(src, node);
+            h.contains("override")
+                || h.contains("__attribute__((constructor")
+                || h.contains("__attribute__((destructor")
+        }
+        // run before main by the C runtime
+        Lang::C => {
+            let h = head(src, node);
+            h.contains("__attribute__((constructor") || h.contains("__attribute__((destructor")
+        }
+        // `//export f` (cgo) and `//go:linkname f`: called by name from C or from another package
+        Lang::Go => {
+            // the directive is the line right above the function
+            let b = before(src, node, 200);
+            let above = b.trim_end().lines().last().unwrap_or("").trim_start();
+            above.starts_with("//export ") || above.starts_with("//go:linkname ")
+        }
+        // a decorator registers the function with a framework (`@app.route`, `@pytest.fixture`, `@click.command`)
+        Lang::Python => node
+            .parent()
+            .filter(|p| p.kind() == "decorated_definition")
+            .is_some_and(|p| {
+                let mut c = p.walk();
+                p.children(&mut c)
+                    .filter(|d| d.kind() == "decorator")
+                    .any(|d| {
+                        let t = String::from_utf8_lossy(&src[d.byte_range()]);
+                        !matches!(t.trim(), "@staticmethod" | "@classmethod" | "@property")
+                            && !t.contains(".setter")
+                    })
+            }),
         Lang::Java => before(src, node, 60).contains("@Override"),
         // `(function name() { ... })(...)`: called where it is written
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => node
@@ -394,6 +429,27 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
             .filter(|p| p.kind() == "parenthesized_expression")
             .and_then(|p| p.parent())
             .is_some_and(|c| c.kind() == "call_expression"),
+        _ => false,
+    }
+}
+
+fn is_public(lang: Lang, src: &[u8], node: Node, name: &str) -> bool {
+    match lang {
+        Lang::Rust => {
+            let mut c = node.walk();
+            node.children(&mut c)
+                .any(|k| k.kind() == "visibility_modifier")
+        }
+        Lang::Go => name.starts_with(|c: char| c.is_uppercase()),
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+            std::iter::successors(node.parent(), |p| p.parent())
+                .take(3)
+                .any(|p| p.kind() == "export_statement")
+        }
+        Lang::Java | Lang::CSharp => {
+            let h = head(src, node);
+            h.contains("public ") || h.contains("protected ")
+        }
         _ => false,
     }
 }

@@ -167,13 +167,13 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
         let mut ids = Vec::with_capacity(p.syms.len());
         {
             let mut ins = tx.prepare_cached(
-                "insert into symbols(file, name, kind, line, end_line, test, ffi, implicit, owner, body, shape, sig) \
-                 values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "insert into symbols(file, name, kind, line, end_line, test, ffi, implicit, public, owner, body, shape, sig) \
+                 values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             )?;
             for s in &p.syms {
                 ins.execute(params![
-                    file, s.name, s.kind, s.line, s.end_line, s.test, s.ffi, s.implicit, s.owner,
-                    s.body, s.shape, s.sig
+                    file, s.name, s.kind, s.line, s.end_line, s.test, s.ffi, s.implicit, s.public,
+                    s.owner, s.body, s.shape, s.sig
                 ])?;
                 ids.push(tx.last_insert_rowid());
             }

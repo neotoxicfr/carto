@@ -1,6 +1,7 @@
 //! carto: an offline map of a code repository, for people and for AI agents.
 
 mod community;
+mod config;
 mod db;
 mod html;
 mod index;
@@ -54,9 +55,10 @@ enum Cmd {
         #[arg(long)]
         loose: bool,
     },
-    /// What runs from the roots a file lists (one `name` or `path:name` a line, `#` comments).
+    /// What runs from the roots a file lists (one `name` or `path:name` a line, `#` comments); without a file,
+    /// from the `entry` lines of carto.conf.
     Reach {
-        roots: PathBuf,
+        roots: Option<PathBuf>,
         #[arg(long, default_value_t = 12)]
         depth: u32,
         /// Every symbol reached, not only the count per file.
@@ -66,7 +68,18 @@ enum Cmd {
         loose: bool,
     },
     /// Dead-code leads: nothing links to them and their name is written nowhere else. To verify, not to delete.
-    Dead,
+    /// Each has a score: 100 when nothing could call it unseen, less for a public API, a method, a misread file.
+    Dead {
+        /// Only leads scored this much or more.
+        #[arg(long, default_value_t = 0)]
+        min: u32,
+    },
+    /// Why a definition is live (the chain of calls from an entry point) or listed as dead.
+    Why {
+        target: String,
+        #[arg(long)]
+        loose: bool,
+    },
     /// Functions with the same body.
     Dupes,
     /// A condensed text map for an agent's prompt: files, definitions with their line and comment.
@@ -128,9 +141,11 @@ fn main() -> anyhow::Result<()> {
     }));
     let cli = Cli::parse();
     let root = cli.root.canonicalize()?;
+    let cfg = config::load(&root)?;
     match cli.cmd {
         Cmd::Index { exclude } => {
             let t = std::time::Instant::now();
+            let exclude: Vec<String> = cfg.exclude.iter().cloned().chain(exclude).collect();
             let s = index::run(&root, &exclude)?;
             println!(
                 "{} files ({} read, {} removed), {} definitions, {} links in {:.1} s",
@@ -179,13 +194,18 @@ fn main() -> anyhow::Result<()> {
             loose,
         } => {
             let db = db::open_existing(&root)?;
-            // a relative path: from the current folder, else from the repository
-            let roots = if roots.exists() {
-                roots
-            } else {
-                root.join(roots)
+            let text = match roots {
+                // a relative path: from the current folder, else from the repository
+                Some(r) if r.exists() => std::fs::read_to_string(r)?,
+                Some(r) => std::fs::read_to_string(root.join(r))?,
+                None => query::entries(&db, &cfg)?.join("\n"),
             };
-            let (start, missing) = query::roots(&db, &std::fs::read_to_string(&roots)?)?;
+            if text.trim().is_empty() {
+                anyhow::bail!(
+                    "no roots: give a file, or `entry` lines in carto.conf that match definitions"
+                );
+            }
+            let (start, missing) = query::roots(&db, &text)?;
             for m in &missing {
                 eprintln!("root not found: {m}");
             }
@@ -197,8 +217,13 @@ fn main() -> anyhow::Result<()> {
             );
             print_reached(&db, &seen, list)?;
         }
-        Cmd::Dead => {
-            let hits = query::dead(&db::open_existing(&root)?, &root)?;
+        Cmd::Why { target, loose } => {
+            for l in query::why(&db::open_existing(&root)?, &root, &cfg, &target, loose)? {
+                println!("{l}");
+            }
+        }
+        Cmd::Dead { min } => {
+            let hits = query::dead(&db::open_existing(&root)?, &root, &cfg, min)?;
             println!(
                 "{} dead-code leads (to verify: reflection, callbacks, exports, macros can hide a use)",
                 hits.len()

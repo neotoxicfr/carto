@@ -143,6 +143,185 @@ pub fn roots(db: &Connection, text: &str) -> anyhow::Result<(Vec<i64>, Vec<Strin
     Ok((ids, missing))
 }
 
+/// Names of the definitions carto.conf's `entry` lines match, for `reach` without a roots file.
+pub fn entries(db: &Connection, cfg: &crate::config::Config) -> anyhow::Result<Vec<String>> {
+    if cfg.entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare("select distinct name from symbols where not test")?;
+    let names: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(names.into_iter().filter(|n| cfg.entry(n)).collect())
+}
+
+/// Why a definition counts as an entry point, if it does.
+fn entry_reason(
+    name: &str,
+    test: bool,
+    ffi: bool,
+    implicit: bool,
+    cfg: &crate::config::Config,
+) -> Option<&'static str> {
+    if test {
+        Some("test code")
+    } else if ffi {
+        Some("callable from another language (extern \"C\", no_mangle)")
+    } else if implicit {
+        Some(
+            "called by the language or a framework (trait impl, override, decorator, constructor, cgo export)",
+        )
+    } else if cfg.entry(name) {
+        Some("an `entry` of carto.conf")
+    } else if !plausible(name) {
+        Some(
+            "a name the runtime or the toolchain calls (main, init, interface methods, reserved names)",
+        )
+    } else {
+        None
+    }
+}
+
+/// Why `target` is live (the shortest chain of calls from an entry point) or listed as dead (no link, and where
+/// else its name is written, if anywhere).
+pub fn why(
+    db: &Connection,
+    root: &Path,
+    cfg: &crate::config::Config,
+    target: &str,
+    loose: bool,
+) -> anyhow::Result<Vec<String>> {
+    let filter = if loose {
+        String::new()
+    } else {
+        format!("and conf in {SURE}")
+    };
+    let mut callers = db.prepare(&format!(
+        "select distinct src from edges where dst = ?1 and src is not null {filter}"
+    ))?;
+    let mut info = db.prepare(
+        "select s.name, s.test or f.test, s.ffi, s.implicit, f.path, s.line from symbols s join files f on f.id = s.file \
+         where s.id = ?1",
+    )?;
+    let mut row = |id: i64| -> rusqlite::Result<(String, bool, bool, bool, String, i64)> {
+        info.query_row([id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+    };
+    let mut out = Vec::new();
+    for id in resolve_target(db, target)? {
+        let (name, test, ffi, implicit, path, line) = row(id)?;
+        out.push(format!("{path}:{line}  {name}"));
+        if let Some(r) = entry_reason(&name, test, ffi, implicit, cfg) {
+            out.push(format!("  live: an entry point, {r}"));
+            continue;
+        }
+        // backward search: the nearest caller that is an entry point
+        let mut parent: HashMap<i64, i64> = HashMap::new();
+        let mut queue = VecDeque::from([id]);
+        let mut found = None;
+        while let Some(s) = queue.pop_front() {
+            let up: Vec<i64> = callers
+                .query_map([s], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for c in up {
+                if c == id || parent.contains_key(&c) {
+                    continue;
+                }
+                parent.insert(c, s);
+                let (n, t, f, i, ..) = row(c)?;
+                if entry_reason(&n, t, f, i, cfg).is_some() {
+                    found = Some(c);
+                    break;
+                }
+                queue.push_back(c);
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(mut s) = found {
+            let (n, t, f, i, ..) = row(s)?;
+            out.push(format!(
+                "  live: reached from {n} ({})",
+                entry_reason(&n, t, f, i, cfg).unwrap_or("")
+            ));
+            while s != id {
+                let (n, .., p, l) = row(s)?;
+                out.push(format!("    {p}:{l}  {n}"));
+                s = parent[&s];
+            }
+            out.push(format!("    {path}:{line}  {name}"));
+        } else if !parent.is_empty() {
+            let mut some: Vec<String> = parent
+                .keys()
+                .take(5)
+                .map(|&c| row(c).map(|r| r.0))
+                .collect::<Result<_, _>>()?;
+            some.sort();
+            out.push(format!(
+                "  unknown: {} functions lead to it, none reached from a known entry point: a dead group, or an \
+                 entry carto cannot see (name it in carto.conf). Among them: {}",
+                parent.len(),
+                some.join(", ")
+            ));
+        } else {
+            let places = mentions(root, &crate::index::excludes(db)?, &name, &path, line)?;
+            if places.is_empty() {
+                out.push(
+                    "  dead lead: no link, and its name is written nowhere else in the repository"
+                        .to_owned(),
+                );
+            } else {
+                out.push(format!(
+                    "  no link, but its name is written elsewhere (a call by name, a config, a doc?): {} places",
+                    places.len()
+                ));
+                out.extend(places.iter().take(5).map(|p| format!("    {p}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Where `name` is written as a word, other than its definition line.
+fn mentions(
+    root: &Path,
+    exclude: &[String],
+    name: &str,
+    def_path: &str,
+    def_line: i64,
+) -> anyhow::Result<Vec<String>> {
+    let files = text_files(root, exclude)?;
+    let mut out: Vec<String> = files
+        .par_iter()
+        .flat_map_iter(|p| {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read(p)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            text.lines()
+                .enumerate()
+                .filter(|(i, l)| {
+                    words(l).any(|w| w == name) && !(rel == def_path && *i as i64 + 1 == def_line)
+                })
+                .map(|(i, _)| format!("{rel}:{}", i + 1))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// Per file: how many of `syms` it holds, most first.
 pub fn by_file(db: &Connection, syms: &HashMap<i64, u32>) -> anyhow::Result<Vec<(String, usize)>> {
     let mut q =
@@ -166,18 +345,70 @@ pub fn describe(db: &Connection, id: i64) -> anyhow::Result<(String, i64, String
 
 /// Dead-code leads: functions nothing links to, whose name the rest of the repository never writes either (a
 /// name in a string, a config, a template or a doc counts as a use). Leads to verify, not a list to delete.
-pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
+/// How sure a dead-code lead is (100: nothing could call it unseen), and why it is less.
+fn dead_score(path: &str, kind: &str, public: bool, errors: i64) -> u32 {
+    let header = [".h", ".hh", ".hpp", ".hxx", ".inl"]
+        .iter()
+        .any(|e| path.ends_with(e));
+    let mut s = 100;
+    // part of an API: callers can live outside the repository
+    if public || header {
+        s -= 30;
+    }
+    // called through an interface or a base class, which carto does not follow
+    if kind == "method" {
+        s -= 20;
+    }
+    // a file the grammar misread: some of its calls are missing from the map
+    if errors > 0 {
+        s -= 20;
+    }
+    s
+}
+
+pub fn dead(
+    db: &Connection,
+    root: &Path,
+    cfg: &crate::config::Config,
+    min: u32,
+) -> anyhow::Result<Vec<Hit>> {
     let mut q = db.prepare(
-        "select f.path, s.line, s.name, s.end_line - s.line + 1 from symbols s join files f on f.id = s.file \
+        "select f.path, s.line, s.name, s.end_line - s.line + 1, s.kind, s.public, f.errors, s.id, \
+         exists (select 1 from edges e where e.dst = s.id) from symbols s join files f on f.id = s.file \
          where s.kind in ('function','method','macro') and not s.test and not f.test and not s.ffi and not s.implicit \
-         and f.skipped is null and not exists (select 1 from edges e where e.dst = s.id)",
+         and f.skipped is null",
     )?;
-    let cands: Vec<(String, i64, String, i64)> = q
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    type Cand = (String, i64, String, i64, u32, i64, bool);
+    let all: Vec<Cand> = q
+        .query_map([], |r| {
+            let kind: String = r.get(4)?;
+            let path: String = r.get(0)?;
+            let score = dead_score(&path, &kind, r.get(5)?, r.get(6)?);
+            Ok((
+                path,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                score,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })?
         .collect::<Result<_, _>>()?;
-    let cands: Vec<_> = cands
-        .into_iter()
-        .filter(|c| plausible(&c.2) && !(is_js(&c.0) && handler(&c.2)) && !c.0.ends_with(".d.ts"))
+    let worth = |c: &Cand| {
+        plausible(&c.2)
+            && !cfg.entry(&c.2)
+            && !(is_js(&c.0) && handler(&c.2))
+            && !c.0.ends_with(".d.ts")
+    };
+    let cands: Vec<&Cand> = all
+        .iter()
+        .filter(|c| {
+            !c.6 && plausible(&c.2)
+                && !cfg.entry(&c.2)
+                && !(is_js(&c.0) && handler(&c.2))
+                && !c.0.ends_with(".d.ts")
+        })
         .collect();
     let names: HashSet<&str> = cands.iter().map(|c| c.2.as_str()).collect();
     // how many times each candidate name is written anywhere in the repository
@@ -213,8 +444,8 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
         *m.entry(c.2.as_str()).or_default() += 1;
         m
     });
-    let mut out: Vec<Hit> = cands
-        .iter()
+    let leads: Vec<&Cand> = cands
+        .into_iter()
         .filter(|c| counts.get(&c.2).copied().unwrap_or(0) <= defs[c.2.as_str()])
         // `"stage_$x"`, `x_##f`, `f"part_{name}"`: names put together at run or build time
         .filter(|c| {
@@ -222,14 +453,71 @@ pub fn dead(db: &Connection, root: &Path) -> anyhow::Result<Vec<Hit>> {
                 .iter()
                 .any(|p| c.2.len() > p.len() && c.2.starts_with(p.as_str()))
         })
-        .map(|c| Hit {
-            path: c.0.clone(),
-            line: c.1,
-            name: c.2.clone(),
-            conf: format!("{} lines", c.3),
-        })
         .collect();
-    out.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    let lead_ids: HashSet<i64> = leads.iter().map(|c| c.5).collect();
+    // dead groups: code whose every caller is a lead or already in a group, along every link (ambiguous ones
+    // too). A cycle nobody enters stays out: one false link (`x.frame()` taken for this file's `frame`) would
+    // otherwise sink a whole live subsystem whose entry carto cannot see
+    let mut callers: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
+    let mut q = db.prepare("select src, dst from edges")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        callers.entry(r.get(1)?).or_default().push(r.get(0)?);
+    }
+    let mut gone: HashSet<i64> = lead_ids.clone();
+    let mut group: Vec<&Cand> = Vec::new();
+    loop {
+        let before = gone.len();
+        for c in all.iter().filter(|c| c.6 && worth(c)) {
+            if gone.contains(&c.5) {
+                continue;
+            }
+            let dead_callers = callers.get(&c.5).is_some_and(|v| {
+                v.iter()
+                    .all(|s| s.is_some_and(|s| s == c.5 || gone.contains(&s)))
+            });
+            if dead_callers {
+                gone.insert(c.5);
+                // written inside a lead: that lead already covers it
+                let inside = leads
+                    .iter()
+                    .any(|l| l.0 == c.0 && l.1 < c.1 && c.1 + c.3 <= l.1 + l.3);
+                if !inside {
+                    group.push(c);
+                }
+            }
+        }
+        if gone.len() == before {
+            break;
+        }
+    }
+    let hit = |c: &Cand, why: &str| Hit {
+        path: c.0.clone(),
+        line: c.1,
+        name: c.2.clone(),
+        conf: format!("{} %, {} lines{why}", c.4, c.3),
+    };
+    let mut out: Vec<Hit> = leads
+        .iter()
+        .filter(|c| c.4 >= min)
+        .map(|c| hit(c, ""))
+        .collect();
+    out.extend(
+        group
+            .iter()
+            .filter(|c| c.4 >= min)
+            .map(|c| hit(c, ", only called by dead code")),
+    );
+    // surest first
+    out.sort_by_cached_key(|h| {
+        let s: u32 = h
+            .conf
+            .split(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        (std::cmp::Reverse(s), h.path.clone(), h.line)
+    });
     Ok(out)
 }
 

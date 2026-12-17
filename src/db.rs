@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Bumped whenever the tables, the queries or the link rules change: an older map is dropped and read again.
-const VERSION: i64 = 15;
+const VERSION: i64 = 16;
 
 const SCHEMA: &str = "
 pragma journal_mode = wal;
@@ -17,7 +17,7 @@ create table if not exists files(
 create table if not exists symbols(
   id integer primary key, file integer not null references files(id) on delete cascade,
   name text not null, kind text not null, line integer not null, end_line integer not null,
-  test integer not null, ffi integer not null, implicit integer not null, owner text, body text, shape text, sig blob);
+  test integer not null, ffi integer not null, implicit integer not null, public integer not null, owner text, body text, shape text, sig blob);
 create table if not exists refs(
   id integer primary key, file integer not null references files(id) on delete cascade,
   src integer references symbols(id) on delete cascade, name text not null, kind text not null,

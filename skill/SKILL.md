@@ -32,9 +32,9 @@ carto callees <target> [--loose]
 carto impact <target> [--depth 3] [--loose]
 carto impact --since <git-rev>             # what changed since main / HEAD~3 (working tree included), and what it touches
 carto reach [entry-points-file] [--depth 12] [--list] [--loose]   # no file: carto.conf's entries
-carto dead [--min 70]                      # dead-code leads, surest first (score 0-100)
+carto dead [--min 70]                      # dead-code leads, surest first (score 0-100), then dead branches
 carto why <target> [--loose]               # why it is live (chain from an entry point) or dead
-carto dupes                                # identical, renamed and near-copy functions
+carto dupes                                # identical, renamed, near-copy functions, copied fragments
 carto report                               # one Markdown page: blocks, pivots, folder cycles
 carto html [--out file]                    # self-contained visual page (.carto/map.html)
 ```
@@ -48,16 +48,17 @@ handlers...), and lists everything reached from them.
 ## Reading the results
 
 Links are made **by name**, without compiling; each carries a confidence.
-- `file`, `dir`, `type`, `unique`, `ffi`: sure in practice, shown by default. A function passed as a value
-  (thread entry, callback, handler table) is linked as a `callback`.
+- `file`, `dir`, `type`, `import`, `unique`, `ffi`: sure in practice, shown by default. A function used as a
+  value (thread entry, callback, handler table, variable, return value) is linked as a `callback`.
 - `ambiguous` (several possible definitions) and `weak` (the name written in a string): only with `--loose`,
   marked `?`; check them in the code.
 
 What carto does not see:
-- function pointers kept in variables, dynamic calls, reflection;
-- calls through C/C++ macros the grammar misreads (the report lists the badly read files);
+- calls built at run time (`getattr(obj, name)()`, tables filled elsewhere, reflection);
+- C/C++ split by `#ifdef` into halves that do not parse, or macros that build code (`macro NAME` in carto.conf
+  fixes the second kind; the report lists the badly read files);
 - standard-library names (`push`, `append`...), linked only within their own file;
-- a copied fragment inside a longer function (`dupes` compares whole functions).
+- a fragment copied with its variables renamed (`dupes` finds fragments of about 6 lines up, names kept).
 
 So:
 - no caller is not proof; before saying "unused", search the name with grep;

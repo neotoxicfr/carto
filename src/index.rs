@@ -439,14 +439,31 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .collect();
 
     // C and C++: the macros to blank, from every file's `#define` lines; a new set reads them all again
+    let is_source = |p: &str| {
+        let ext = p
+            .rsplit_once('.')
+            .map_or("", |(_, e)| e)
+            .to_ascii_lowercase();
+        matches!(
+            ext.as_str(),
+            "c" | "cc" | "cpp" | "cxx" | "c++" | "m" | "mm" | "cu"
+        )
+    };
     let c_like = |l: &Lang| matches!(l, Lang::C | Lang::Cpp);
-    let defines: Vec<Vec<u8>> = files
+    let defines: Vec<(bool, Vec<u8>)> = files
         .par_iter()
         .filter(|(_, l)| c_like(l))
-        .filter_map(|(path, _)| std::fs::read(root.join(path)).ok())
+        .filter_map(|(path, _)| Some((is_source(path), std::fs::read(root.join(path)).ok()?)))
         .collect();
-    let blank = crate::macros::Blank::new(defines.iter().map(Vec::as_slice), macros);
-    let expand = crate::macros::Expander::new(defines.iter().map(Vec::as_slice), macros);
+    let blank = crate::macros::Blank::new(defines.iter().map(|(_, d)| d.as_slice()), macros);
+    // a macro to expand in another file is one a header shares; a source file's own are its own
+    let expand = crate::macros::Expander::new(
+        defines
+            .iter()
+            .filter(|(s, _)| !s)
+            .map(|(_, d)| d.as_slice()),
+        macros,
+    );
     drop(defines);
     let jobs: Vec<Job> = files
         .par_iter()

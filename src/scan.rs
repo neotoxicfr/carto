@@ -447,6 +447,18 @@ pub fn skip_reason(src: &[u8]) -> Option<&'static str> {
     {
         return Some("not code");
     }
+    // a template a build fills in (`@DRAW_ARGS@;` on a line of its own)
+    if String::from_utf8_lossy(src).lines().any(|l| {
+        let t = l.trim_start();
+        t.strip_prefix('@').is_some_and(|r| {
+            let n = r
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(0);
+            n > 0 && r[n..].starts_with('@')
+        })
+    }) {
+        return Some("template");
+    }
     // a JavaScript bundle a tool assembled: someone else's code, not minified
     if first.starts_with("(function(){function r(e,n,t){")
         || ["webpackbootstrap", "parcelrequire"]
@@ -623,6 +635,11 @@ pub fn is_test_path(path: &str) -> bool {
 }
 
 pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyhow::Result<Parsed> {
+    // C and C++: preprocessor lines inside a list, which the grammar takes nowhere there
+    let listed = matches!(lang, Lang::C | Lang::Cpp)
+        .then(|| crate::macros::list_directives(src))
+        .flatten();
+    let src = listed.as_deref().unwrap_or(src);
     parser.set_language(&lang.grammar())?;
     let tree = parser
         .parse(src, None)
@@ -1732,6 +1749,44 @@ mod tests {
         let text = String::from_utf8(e).unwrap();
         let p = run(lang, &text);
         (text, p)
+    }
+
+    #[test]
+    fn cpp_the_grammar_refuses_more() {
+        // a test header that defines a subcase twice, one per counter macro; a calling convention in a macro of the
+        // file's own, a real macro of the same name elsewhere
+        let defines = "#define CAT_(a, b) a##b\n#define CAT(a, b) CAT_(a, b)\n#ifdef __COUNTER__\n#define ANON(x) CAT(x, __COUNTER__)\n#else\n#define ANON(x) CAT(x, __LINE__)\n#endif\n#define SUBCASE(n) if (const Sub & ANON(SUB_) = Sub(n))\n";
+        let src = "#ifdef _WIN32\n#define CALL __cdecl\n#else\n#define CALL\n#endif\n\
+                   enum : uint32_t { A, B };\n\
+                   using Ptr = Id Defs::*;\n\
+                   void* operator new[](size_t n) { return operator new(n); }\n\
+                   template class Box<int>;\n\
+                   #include <vector>\nSTUB_ALL\n\
+                   static_assert(offsetof(union u, a.b) == 0, \"x\");\n\
+                   static _Thread_local int tl;\n\
+                   static _Atomic(const char *) word;\n\
+                   int CALL model(void* p, bool* = nullptr) {\n  using a::b, c::d;\n  x = 1, y += 2, z <<= 1;\n  S s{.target{pc}, .n = 1};\n  auto r = R\"(a \"(\" b)\";\n  SUBCASE(\"one\") { go(); }\n  return p ? 1 : throw std::runtime_error(\"x\");\n}\n";
+        let (text, p) = read_c(Lang::Cpp, defines, src);
+        assert_eq!(p.errors, 0, "{text}");
+        assert!(names(&p).contains(&"model"), "{:?}", names(&p));
+        assert!(p.refs.iter().any(|r| r.name == "go"));
+    }
+
+    #[test]
+    fn pieces_a_build_includes() {
+        // the piece closes the function, opens a namespace, or stands for a value; a header leaves a namespace open
+        let src = "void f(int x) {\n  if (x) {\n#include \"cut/a.inc\"\n}\n\
+                   #include \"cut/b.inc\"\n}  // namespace\n\
+                   int g() {\n  auto r =\n#include \"cut/c.inc\"\n  ;\n  return\n#include \"cut/d.inc\"\n    , 1);\n}\n\
+                   static int h(int w) {\n#include \"cut/e.inc\"\nstatic int k(void) { return h(1); }\n\
+                   namespace open {\nint m() { return 0; }\n";
+        let (text, p) = read_c(Lang::Cpp, "", src);
+        assert_eq!(p.errors, 0, "{text}");
+        let n = names(&p);
+        assert!(
+            ["f", "g", "h", "k", "m"].iter().all(|x| n.contains(x)),
+            "{n:?}"
+        );
     }
 
     #[test]

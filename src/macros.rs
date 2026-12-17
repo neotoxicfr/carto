@@ -33,6 +33,13 @@ const PRESET: &[&str] = &[
     "JNICALL",
     "CL_API_ENTRY",
     "CL_API_CALL",
+    // the calling conventions a macro may stand for (`#define CALL __cdecl`)
+    "__cdecl",
+    "__stdcall",
+    "__fastcall",
+    "__vectorcall",
+    "__thiscall",
+    "__clrcall",
     // Qt: `Q_OBJECT`, `public Q_SLOTS:`, `Q_EMIT changed();`; `Q_SIGNALS:` reads as `public:`
     "Q_OBJECT",
     "Q_GADGET",
@@ -78,6 +85,9 @@ const ATTRIBUTE_WORDS: &[&str] = &[
     "__restrict__",
     "_Atomic",
     "volatile",
+    "const",
+    "constexpr",
+    "thread_local",
     "static",
     "extern",
 ];
@@ -162,7 +172,25 @@ impl Blank {
     /// `src` with every listed macro blanked (and, for carto.conf ones, the parentheses after it), outside
     /// preprocessor lines.
     pub fn apply(&self, src: &[u8]) -> Option<Vec<u8>> {
-        if self.names.is_empty() {
+        // the file's own macros first: an attribute here (`#define CALL __cdecl`) is blanked, a real macro
+        // (`#define CALL(f) ...`) is not, whatever other files say
+        let mut own_attr: HashSet<Vec<u8>> = HashSet::new();
+        let mut own_other: HashSet<Vec<u8>> = HashSet::new();
+        for (name, body) in define_lines(src) {
+            let attr = match &body {
+                Body::Words(w) => w.iter().all(|w| {
+                    self.names.contains_key(w.as_bytes()) || own_attr.contains(w.as_bytes())
+                }),
+                _ => false,
+            };
+            if attr && made_up(&name) && !own_other.contains(name.as_bytes()) {
+                own_attr.insert(name.into_bytes());
+            } else {
+                own_attr.remove(name.as_bytes());
+                own_other.insert(name.into_bytes());
+            }
+        }
+        if self.names.is_empty() && own_attr.is_empty() {
             return None;
         }
         let mut out = src.to_vec();
@@ -192,20 +220,40 @@ impl Blank {
             while i < src.len() && (src[i].is_ascii_alphanumeric() || src[i] == b'_') {
                 i += 1;
             }
-            let Some(&args) = self.names.get(&src[start..i]) else {
+            let word = &src[start..i];
+            let Some(&args) = (if own_other.contains(word) {
+                None
+            } else if own_attr.contains(word) {
+                Some(&false)
+            } else {
+                self.names.get(word)
+            }) else {
                 continue;
             };
-            // an attribute that says who runs the function (`constructor`, `cleanup(f)`) stays: carto reads it
+            // an attribute that says who runs the function (`constructor`, `cleanup(f)`) stays: carto reads it; not
+            // before a variable's `= value`, where the grammar takes none
             let gnu = GNU.iter().any(|g| g.as_bytes() == &src[start..i]);
             if gnu {
-                let end = src[i..]
-                    .iter()
-                    .position(|&c| c == b';' || c == b'{')
-                    .map_or(src.len(), |e| i + e);
+                let mut depth = 0;
+                let mut end = i;
+                while end < src.len() {
+                    match src[end] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        b';' | b'{' if depth == 0 => break,
+                        _ => {}
+                    }
+                    end += 1;
+                    if depth == 0 && src[end - 1] == b')' {
+                        break;
+                    }
+                }
                 let args = String::from_utf8_lossy(&src[i..end]);
-                if ["constructor", "destructor", "cleanup"]
-                    .iter()
-                    .any(|k| args.contains(k))
+                let valued = src[end..].trim_ascii_start().first() == Some(&b'=');
+                if !valued
+                    && ["constructor", "destructor", "cleanup"]
+                        .iter()
+                        .any(|k| args.contains(k))
                 {
                     continue;
                 }
@@ -294,9 +342,14 @@ impl Blank {
 /// becomes one more item, `(x , f(), err)`; Qt's `signals:` reads as `public:`, `public slots:` as `public:`.
 /// Lines kept. `None` when there is none.
 fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
+    // first the pieces a build includes: their missing brackets put back, not the file's own taken away
+    let cut = included_pieces(src);
+    let src = cut.as_deref().unwrap_or(src);
     let mut out = src.to_vec();
-    let mut changed = false;
+    let mut changed = cut.is_some();
     let mut open: Vec<(u8, usize)> = Vec::new(); // the brackets around, and where they open
+    // the brackets open at each `#if` around: each branch starts from them again
+    let mut branches: Vec<Vec<(u8, usize)>> = Vec::new();
     let mut i = 0;
     let mut line_start = true;
     let mut directive = false;
@@ -310,13 +363,25 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
         let c = src[i];
         if c == b'\n' {
             directive = directive && continues(src, i);
-            line_start = true;
+            line_start = !directive;
             i += 1;
             continue;
         }
         if line_start && !c.is_ascii_whitespace() {
             line_start = false;
             directive = c == b'#';
+            if directive {
+                let w = src[i + 1..].trim_ascii_start();
+                if w.starts_with(b"if") {
+                    branches.push(open.clone());
+                } else if w.starts_with(b"el") {
+                    if let Some(b) = branches.last() {
+                        open = b.clone();
+                    }
+                } else if w.starts_with(b"endif") {
+                    branches.pop();
+                }
+            }
         }
         if directive {
             i += 1;
@@ -336,7 +401,30 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 .map_or(src.len(), |e| i + 2 + e + 2);
             continue;
         }
-        if (c == b's') && (i == 0 || !is_word(src[i - 1])) {
+        // a pointer to a member, `Id Defs::*`, `R (T::*)(A)`: a plain pointer, the class's name gone
+        if c == b':'
+            && src[i..].starts_with(b"::")
+            && src[i + 2..].trim_ascii_start().first() == Some(&b'*')
+            && i > 0
+            && is_word(src[i - 1])
+        {
+            let mut a = i;
+            loop {
+                while a > 0 && is_word(src[a - 1]) {
+                    a -= 1;
+                }
+                if a >= 2 && &src[a - 2..a] == b"::" && a > 2 && is_word(src[a - 3]) {
+                    a -= 2;
+                } else {
+                    break;
+                }
+            }
+            out[a..i + 2].fill(b' ');
+            changed = true;
+            i += 2;
+            continue;
+        }
+        if (c.is_ascii_alphabetic() || c == b'_') && (i == 0 || !is_word(src[i - 1])) {
             let e = (i..src.len())
                 .find(|&k| !is_word(src[k]))
                 .unwrap_or(src.len());
@@ -354,6 +442,125 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 b"slots" if colon && access => {
                     out[i..e].fill(b' ');
                     changed = true;
+                }
+                // `offsetof(union x, f)`: the grammar takes a type there only without its keyword
+                b"offsetof" if src.get(e) == Some(&b'(') => {
+                    // `offsetof(T, a.b)`: the grammar takes one field, `a_b`
+                    let mut depth = 0;
+                    let mut second = false;
+                    let mut k = e;
+                    while k < src.len() {
+                        match src[k] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            b',' if depth == 1 => second = true,
+                            b'.' if second && depth == 1 => {
+                                out[k] = b'_';
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                }
+                // `a ? b : throw e`: the grammar takes no throw there, the expression stays
+                b"throw"
+                    if before.last() == Some(&b'?')
+                        || (before.last() == Some(&b':') && !before.ends_with(b"::")) =>
+                {
+                    out[i..e].fill(b' ');
+                    changed = true;
+                }
+                // `return operator new(n)`: a call, read as a function's
+                b"operator"
+                    if (matches!(before.last(), Some(b'=' | b'(' | b','))
+                        || before.ends_with(b"return"))
+                        && (src[e..].starts_with(b" new") || src[e..].starts_with(b" delete")) =>
+                {
+                    out[e] = b'_';
+                    changed = true;
+                }
+                // `using a::b, c::d;` in a function: one `using` each, the next read as a name
+                b"using"
+                    if matches!(open.last(), Some(&(b'{', at))
+                        if matches!(uncommented(&src[..at]).last(), Some(b')'))) =>
+                {
+                    let mut depth = 0;
+                    let mut k = e;
+                    let mut commas = Vec::new();
+                    while k < src.len() && !(depth == 0 && src[k] == b';') {
+                        match src[k] {
+                            b'(' | b'<' | b'[' | b'{' => depth += 1,
+                            b')' | b'>' | b']' | b'}' => depth -= 1,
+                            b',' if depth == 0 => commas.push(k),
+                            b'=' => {
+                                commas.clear();
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    for k in commas {
+                        out[k] = b';';
+                        changed = true;
+                    }
+                }
+                // what C's grammar does not know: `_Thread_local`, a calling convention after `*`; and C++'s
+                // `extern template class X<T>;`
+                b"_Thread_local" | b"__thread" | b"__stdcall" | b"__cdecl" | b"__fastcall"
+                | b"__vectorcall" | b"__thiscall" | b"__clrcall" => {
+                    out[i..e].fill(b' ');
+                    changed = true;
+                }
+                // `_Atomic(const char *) x`: the type in parentheses, read without them
+                b"_Atomic" if src.get(e) == Some(&b'(') => {
+                    let mut depth = 0;
+                    let mut k = e;
+                    while k < src.len() {
+                        match src[k] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if k < src.len() {
+                        out[i..=e].fill(b' ');
+                        out[k] = b' ';
+                        changed = true;
+                    }
+                }
+                // `template class Foo<int>;`: an explicit instantiation reads as a declaration
+                b"template"
+                    if [&b"class "[..], b"struct "]
+                        .iter()
+                        .any(|k| src[e..].trim_ascii_start().starts_with(k)) =>
+                {
+                    out[i..e].fill(b' ');
+                    changed = true;
+                }
+                b"extern" if src[e..].trim_ascii_start().starts_with(b"template") => {
+                    out[i..e].fill(b' ');
+                    changed = true;
+                }
+                // `enum : uint32_t { ... }`, no name: the base type goes
+                b"enum" if colon => {
+                    let k = e + src[e..].len() - src[e..].trim_ascii_start().len();
+                    if let Some(end) = src[k..].iter().position(|&b| b == b'{' || b == b';') {
+                        blank(&mut out, k, k + end);
+                        changed = true;
+                    }
                 }
                 _ => {}
             }
@@ -382,8 +589,55 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 continue;
             }
             b'(' | b'[' | b'{' => open.push((c, i)),
+            // one that closes nothing here: what it closes was opened in an included piece (`#include "a.inc"`)
             b')' | b']' | b'}' => {
-                open.pop();
+                if open.pop().is_none() && branches.is_empty() {
+                    out[i] = b' ';
+                    changed = true;
+                }
+            }
+            // `.target{pc}` in a list of values reads as `.target=pc `
+            b'.' if matches!(src[..i].trim_ascii_end().last(), Some(b'{' | b',')) => {
+                let e = (i + 1..src.len())
+                    .find(|&k| !is_word(src[k]))
+                    .unwrap_or(src.len());
+                if e > i + 1 && src.get(e) == Some(&b'{') {
+                    let mut depth = 0;
+                    let mut k = e;
+                    while k < src.len() {
+                        match src[k] {
+                            b'"' | b'\'' => {
+                                k = literal_end(src, k);
+                                continue;
+                            }
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if k < src.len() {
+                        out[e] = b'=';
+                        out[k] = b' ';
+                        changed = true;
+                    }
+                }
+            }
+            // `x &= m`, `y <<= 2`: a compound assignment, as an item of a list
+            b'=' if !matches!(src.get(i + 1), Some(b'=')) && compound(src, i) > 0 => {
+                let op = compound(src, i);
+                if let Some(&(b'(', at)) = open.last()
+                    && list(src, at, i - op)
+                {
+                    out[i - op] = b',';
+                    out[i - op + 1..=i].fill(b' ');
+                    changed = true;
+                }
             }
             b'=' if !matches!(src.get(i + 1), Some(b'='))
                 && (i == 0 || !b"=<>!+-*/%&|^".contains(&src[i - 1])) =>
@@ -407,6 +661,25 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 {
                     out[i] = b',';
                     changed = true;
+                } else if open.last().map(|o| o.0) == Some(b'(')
+                    && src[..i].ends_with(b" ")
+                    && matches!(uncommented(&src[..i]).last(), Some(b'*' | b'&' | b')'))
+                {
+                    // `uint64_t* = nullptr`: a default value for a parameter with no name goes
+                    let mut depth = 0;
+                    let mut k = i;
+                    while k < src.len() && !(depth == 0 && matches!(src[k], b',' | b')')) {
+                        match src[k] {
+                            b'(' | b'[' | b'{' => depth += 1,
+                            b')' | b']' | b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    blank(&mut out, i, k);
+                    changed = true;
+                    i = k;
+                    continue;
                 } else if src.get(j) == Some(&b'{') && open.last().map(|o| o.0) == Some(b'(') {
                     let mut depth = 0;
                     let mut k = j;
@@ -439,11 +712,500 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
     changed.then_some(out)
 }
 
-/// Whether the `(` at `at` opens an expression (after `(`, `=`, `,` or `return`) whose items, from `from` on, are
-/// split by a comma before its `)`.
+/// A piece of code `#include "piece.inc"`d in the middle of the file's own, that a build writes: its brackets are not
+/// here, the file's do not match. Its line takes what the code around it lacks: in an expression
+/// (`auto r =` then the piece, then `;`), a `0` with the parentheses the rest closes or leaves open; before a `}` at
+/// the start of a line, which closes a function or a namespace, the `}` of the blocks the piece closed (the blocks
+/// opened on indented lines), or the `namespace {` it opened.
+fn included_pieces(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = src.to_vec();
+    let mut changed = false;
+    let mut open: Vec<(bool, bool)> = Vec::new(); // per `{`: its line is indented, it opens a function's body
+    let mut branches: Vec<Vec<(bool, bool)>> = Vec::new(); // the blocks open at each `#if` around
+    // the indentation of the line the statement began on (a function's `{` after parameters on several lines)
+    let mut stmt_indent = 0;
+    let mut fresh = true;
+    // the last include met in code: its line, and the blocks open there; only those can it have closed
+    let mut piece: Option<(usize, usize, usize)> = None;
+    let mut indent = 0;
+    let mut i = 0;
+    let mut line_start = true;
+    let put = |out: &mut Vec<u8>, (a, e, _): (usize, usize, usize), fill: &[u8]| {
+        if fill.is_empty() || fill.len() > e - a {
+            return false;
+        }
+        out[a..e]
+            .iter_mut()
+            .filter(|b| !matches!(**b, b'\n' | b'\r'))
+            .for_each(|b| *b = b' ');
+        out[a..a + fill.len()].copy_from_slice(fill);
+        true
+    };
+    while i < src.len() {
+        let c = src[i];
+        if c == b'\n' {
+            line_start = true;
+            indent = 0;
+            i += 1;
+            continue;
+        }
+        if line_start && c == b'#' {
+            let e = (i..src.len())
+                .find(|&k| src[k] == b'\n' && !continues(src, k))
+                .unwrap_or(src.len());
+            let w = src[i + 1..e].trim_ascii_start();
+            if w.starts_with(b"if") {
+                branches.push(open.clone());
+            } else if w.starts_with(b"el") {
+                if let Some(b) = branches.last() {
+                    open = b.clone();
+                }
+            } else if w.starts_with(b"endif") {
+                branches.pop();
+            }
+            if w.starts_with(b"include") && w[7..].trim_ascii_start().starts_with(b"\"") {
+                piece = Some((i, e, open.len()));
+                // in an expression: after `=`, `(`, `,` or `return`, or before `;`, `,`, `(`, `)`
+                let before = uncommented(&src[..i]);
+                let after = src[e..].trim_ascii_start();
+                let expr = open.iter().any(|&(_, body)| body)
+                    && (matches!(before.last(), Some(b'=' | b'(' | b','))
+                        || (before.ends_with(b"return")
+                            && !before
+                                .get(before.len().wrapping_sub(7))
+                                .is_some_and(|&b| is_word(b)))
+                        || matches!(after.first(), Some(b';' | b',' | b')')));
+                if expr {
+                    // the parentheses open before the piece, and those closed after it, to the statement's end
+                    let mut left = 0i32;
+                    for &b in before.iter().rev() {
+                        match b {
+                            b';' | b'{' | b'}' => break,
+                            b'(' => left += 1,
+                            b')' => left -= 1,
+                            _ => {}
+                        }
+                    }
+                    let mut right = 0i32;
+                    let mut depth = 0i32;
+                    for &b in after {
+                        match b {
+                            b';' | b'{' | b'}' if depth >= 0 => break,
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth < 0 {
+                                    right += 1;
+                                    depth = 0;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let left = left.max(0) as usize;
+                    let right = right as usize;
+                    let mut fill = vec![b'('; right.saturating_sub(left)];
+                    fill.push(b'0');
+                    fill.extend(std::iter::repeat_n(b')', left.saturating_sub(right)));
+                    if put(&mut out, (i, e, 0), &fill) {
+                        changed = true;
+                        piece = None;
+                    }
+                }
+            }
+            i = e;
+            continue;
+        }
+        let first = line_start && !c.is_ascii_whitespace();
+        if line_start && c.is_ascii_whitespace() {
+            indent += 1;
+        } else {
+            line_start = false;
+        }
+        if fresh
+            && !c.is_ascii_whitespace()
+            && !(c == b'/' && matches!(src.get(i + 1), Some(b'/' | b'*')))
+        {
+            stmt_indent = indent;
+            fresh = false;
+        }
+        if matches!(c, b';' | b'{' | b'}') {
+            fresh = true;
+        }
+        // a definition at the start of a line, a function still open before it: the piece closed that function
+        if first
+            && indent == 0
+            && (c.is_ascii_alphabetic() || c == b'_')
+            && let Some((_, _, depth)) = piece
+            && open.len() <= depth
+            && let Some(at) = open.iter().rposition(|&(indented, body)| !indented && body)
+        {
+            let e = (i..src.len())
+                .find(|&k| !is_word(src[k]))
+                .unwrap_or(src.len());
+            let label = e > i
+                && src[e..].trim_ascii_start().starts_with(b":")
+                && !src[e..].trim_ascii_start().starts_with(b"::");
+            if !label
+                && put(
+                    &mut out,
+                    piece.take().unwrap(),
+                    &vec![b'}'; open.len() - at],
+                )
+            {
+                changed = true;
+                open.truncate(at);
+            }
+        }
+        match c {
+            b'"' | b'\'' => {
+                i = literal_end(src, i);
+                continue;
+            }
+            b'/' if src.get(i + 1) == Some(&b'/') => {
+                i = src[i..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(src.len(), |e| i + e);
+                continue;
+            }
+            b'/' if src.get(i + 1) == Some(&b'*') => {
+                i = src[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(src.len(), |e| i + 2 + e + 2);
+                continue;
+            }
+            b'{' => open.push((
+                stmt_indent > 0,
+                uncommented(&src[..i]).last() == Some(&b')'),
+            )),
+            b'}' => {
+                // at the start of a line: it closes a block opened on a line at the start too
+                let extra = open
+                    .iter()
+                    .rev()
+                    .take_while(|&&(indented, _)| indented)
+                    .count();
+                if first
+                    && indent == 0
+                    && (open.is_empty() || extra > 0)
+                    && piece.is_some_and(|(_, _, depth)| open.len() <= depth)
+                    && let Some(p) = piece.take()
+                {
+                    // a namespace the piece opened, when the line says so (`}  // namespace x`)
+                    let named = src[i + 1..]
+                        .trim_ascii_start()
+                        .strip_prefix(b"//")
+                        .or_else(|| src[i + 1..].trim_ascii_start().strip_prefix(b"/*"))
+                        .is_some_and(|r| r.trim_ascii_start().starts_with(b"namespace"));
+                    let fill = if open.is_empty() {
+                        if !named {
+                            Vec::new()
+                        } else {
+                            b"namespace {".to_vec()
+                        }
+                    } else {
+                        vec![b'}'; extra]
+                    };
+                    if put(&mut out, p, &fill) {
+                        changed = true;
+                        if open.is_empty() {
+                            open.push((false, false));
+                        } else {
+                            open.truncate(open.len() - extra);
+                        }
+                    }
+                }
+                open.pop();
+                if open.is_empty() {
+                    piece = None;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // blocks still open at the end (a header that opens a namespace its includer closes): closed in the spaces
+    // the file ends with
+    if !open.is_empty() && branches.is_empty() {
+        let mut k = out.len();
+        let mut left = open.len();
+        while left > 0 && k > 0 && out[k - 1].is_ascii_whitespace() {
+            k -= 1;
+            out[k] = b'}';
+            left -= 1;
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Preprocessor lines where the grammar takes none, blanked: inside an argument list, a list of values or an `enum`
+/// (`#define X(f) OP_##f,` before `X_LIST(X)`, `#ifdef _WIN32` between two arguments: both branches stay, as
+/// items). `__has_include("x.h")` reads as `__has_include(1)`. Lines kept. `None` when there is none.
+pub fn list_directives(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = src.to_vec();
+    let mut changed = false;
+    let mut open: Vec<bool> = Vec::new(); // per bracket: a list (arguments, values, enumerators)
+    let mut head = 0; // where the current statement began
+    let mut i = 0;
+    let mut line_start = true;
+    while i < src.len() {
+        let c = src[i];
+        if c == b'\n' {
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if line_start && !c.is_ascii_whitespace() {
+            line_start = false;
+            if open.last() != Some(&true)
+                && let Some(e) = lone_macro(src, i)
+            {
+                out[i..e].fill(b' ');
+                changed = true;
+                i = e;
+                continue;
+            }
+            if c == b'#' {
+                let mut e = i;
+                loop {
+                    match src[e..].iter().position(|&b| b == b'\n').map(|n| e + n) {
+                        Some(n) if continues(src, n) => e = n + 1,
+                        Some(n) => {
+                            e = n;
+                            break;
+                        }
+                        None => {
+                            e = src.len();
+                            break;
+                        }
+                    }
+                }
+                // a comment that opens on the line and ends further down (`#ifndef X /* ...\n ... */`)
+                if let Some(a) = src[i..e].windows(2).position(|w| w == b"/*").map(|a| i + a)
+                    && let Some(z) = src[a + 2..]
+                        .windows(2)
+                        .position(|w| w == b"*/")
+                        .map(|z| a + 4 + z)
+                    && z > e
+                {
+                    out[a..z]
+                        .iter_mut()
+                        .filter(|b| **b != b'\n')
+                        .for_each(|b| *b = b' ');
+                    changed = true;
+                    e = z;
+                }
+                if open.last() == Some(&true) {
+                    out[i..e]
+                        .iter_mut()
+                        .filter(|b| **b != b'\n')
+                        .for_each(|b| *b = b' ');
+                    changed = true;
+                } else if let Some(h) = src[i..e].windows(14).position(|w| w == b"__has_include(") {
+                    let a = i + h + 14;
+                    if let Some(z) = src[a..e].iter().position(|&b| b == b')') {
+                        out[a..a + z].fill(b' ');
+                        if z > 0 {
+                            out[a] = b'1';
+                        }
+                        changed = true;
+                    }
+                }
+                i = e;
+                continue;
+            }
+        }
+        if src[i..].starts_with(b"//") {
+            i = src[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |e| i + e);
+            continue;
+        }
+        if src[i..].starts_with(b"/*") {
+            i = src[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(src.len(), |e| i + 4 + e);
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => {
+                i = literal_end(src, i);
+                continue;
+            }
+            b'(' | b'[' => open.push(true),
+            b'{' => {
+                let before = src[..i].trim_ascii_end();
+                let words: Vec<&[u8]> = src[head..i]
+                    .split(|b| !is_word(*b))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let enumeration = words.contains(&&b"enum"[..]);
+                // `std::string text { ... };`: a type, a name, its value
+                let value = before.last().is_some_and(|&b| is_word(b))
+                    && words.len() >= 2
+                    && !src[head..i].contains(&b'(')
+                    && !words.iter().any(|w| {
+                        matches!(
+                            *w,
+                            b"struct"
+                                | b"class"
+                                | b"union"
+                                | b"namespace"
+                                | b"else"
+                                | b"do"
+                                | b"try"
+                                | b"extern"
+                        )
+                    });
+                open.push(
+                    enumeration
+                        || value
+                        || matches!(before.last(), Some(b'=' | b',' | b'(' | b'{' | b'['))
+                        || before.ends_with(b"return"),
+                );
+                head = i + 1;
+            }
+            b')' | b']' => {
+                open.pop();
+            }
+            b'}' => {
+                open.pop();
+                head = i + 1;
+            }
+            b';' => head = i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// Two definitions of a macro with the same parameters and the same code, but for names that are not parameters.
+fn same_but_names(
+    (pa, va, ba, oa): &(Vec<String>, bool, String, bool),
+    (pb, vb, bb, ob): &(Vec<String>, bool, String, bool),
+) -> bool {
+    let tokens = |b: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut word = String::new();
+        for c in b.chars() {
+            if is_word(c as u8) && c.is_ascii() {
+                word.push(c);
+                continue;
+            }
+            if !word.is_empty() {
+                out.push(std::mem::take(&mut word));
+            }
+            if !c.is_whitespace() {
+                out.push(c.to_string());
+            }
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+        out
+    };
+    let (ta, tb) = (tokens(ba), tokens(bb));
+    pa == pb
+        && va == vb
+        && oa == ob
+        && !pa.is_empty()
+        && ta.len() == tb.len()
+        && ta.iter().zip(&tb).all(|(a, b)| {
+            a == b
+                || (is_word(a.as_bytes()[0])
+                    && is_word(b.as_bytes()[0])
+                    && !a.as_bytes()[0].is_ascii_digit()
+                    && !b.as_bytes()[0].is_ascii_digit()
+                    && !pa.contains(a)
+                    && !pa.contains(b))
+        })
+}
+
+/// A line of one name in capitals between statements (`STUB_ALL`), once macros are expanded: a macro that declares,
+/// read as nothing. Not a return type over its function's line (`HANDLE WINAPI` then `f(...)`). Its end.
+fn lone_macro(src: &[u8], i: usize) -> Option<usize> {
+    let e = (i..src.len())
+        .find(|&k| !is_word(src[k]))
+        .unwrap_or(src.len());
+    if !is_macro_name(&String::from_utf8_lossy(&src[i..e]))
+        || !matches!(code_end(&src[..i]).last(), None | Some(b';' | b'{' | b'}'))
+    {
+        return None;
+    }
+    let end = src[e..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(src.len(), |n| e + n);
+    let rest = src[e..end].trim_ascii();
+    if !(rest.is_empty() || rest.starts_with(b"//")) {
+        return None;
+    }
+    let next = src[e..].trim_ascii_start();
+    let w = next.iter().position(|&b| !is_word(b)).unwrap_or(next.len());
+    let declarator = w > 0
+        && next[w..].trim_ascii_start().starts_with(b"(")
+        && !is_macro_name(&String::from_utf8_lossy(&next[..w]));
+    (!declarator && !next.starts_with(b"*")).then_some(e)
+}
+
+/// `src` without the spaces and comments at its end, `// line` ones included.
+fn code_end(mut src: &[u8]) -> &[u8] {
+    loop {
+        src = uncommented(src);
+        let line = src.iter().rposition(|&b| b == b'\n').map_or(0, |n| n + 1);
+        // a preprocessor line ends a statement too
+        if src[line..].trim_ascii_start().starts_with(b"#") {
+            if line == 0 {
+                return &src[..0];
+            }
+            src = &src[..line];
+            continue;
+        }
+        match src[line..].windows(2).position(|w| w == b"//") {
+            Some(c) if !src[line..line + c].contains(&b'"') => src = &src[..line + c],
+            _ => return src,
+        }
+    }
+}
+
+/// `src` without the spaces and `/* comments */` at its end.
+fn uncommented(mut src: &[u8]) -> &[u8] {
+    loop {
+        src = src.trim_ascii_end();
+        match src.strip_suffix(b"*/") {
+            Some(r) => match r.windows(2).rposition(|w| w == b"/*") {
+                Some(a) => src = &r[..a],
+                None => return src,
+            },
+            None => return src,
+        }
+    }
+}
+
+/// The length of the operator before the `=` at `i` when it is a compound assignment (`&=` 1, `<<=` 2), else 0.
+fn compound(src: &[u8], i: usize) -> usize {
+    match &src[..i] {
+        [.., b'<', b'<'] | [.., b'>', b'>'] => 2,
+        [.., p] if b"+-*/%&|^".contains(p) => 1,
+        _ => 0,
+    }
+}
+
+/// Whether the `(` at `at` opens an expression (after `(`, `=`, `,`, an operator or `return`) whose items, from
+/// `from` on, are split by a comma before its `)`.
 fn list(src: &[u8], at: usize, from: usize) -> bool {
     let before = src[..at].trim_ascii_end();
-    if !(matches!(before.last(), Some(b'(' | b'=' | b',')) || before.ends_with(b"return")) {
+    if !(matches!(
+        before.last(),
+        Some(b'(' | b'=' | b',' | b'&' | b'|' | b'!' | b'?' | b':')
+    ) || before.ends_with(b"return"))
+    {
         return false;
     }
     let mut depth = 0;
@@ -734,6 +1496,10 @@ impl Expander {
                     _ if defs.iter().filter(|d| keeps(d)).count() == 1 => {
                         defs.into_iter().find(|d| keeps(d))
                     }
+                    // the same code but for a name (`CAT(x, __COUNTER__)`, else `CAT(x, __LINE__)`): the first
+                    _ if defs.iter().all(|d| same_but_names(d, &defs[0])) => {
+                        defs.into_iter().next()
+                    }
                     _ => None,
                 };
                 (name, def)
@@ -745,6 +1511,8 @@ impl Expander {
             // `vkCmdDraw(...)` named like the function it stands for: only in the file that defines it, other
             // files may define the function itself
             .filter(|(n, _)| !n.bytes().any(|b| b.is_ascii_lowercase()))
+            // `T(...)`, `K(x)`: a one- or two-letter macro of a file elsewhere is that file's; here it is a type
+            .filter(|(n, _)| n.len() >= 3)
             .filter_map(|(n, d)| {
                 let (params, variadic, body, object) = d?;
                 (body.len() <= 4000).then_some((
@@ -908,7 +1676,13 @@ impl Expander {
                 i += 1;
             }
             let name = &text[start..i];
-            match self.call(&local, &text, start, name, &mut Vec::new(), 0) {
+            // `value.U32()`, `p->F(x)`: a member, not the macro
+            let member = text[..start].trim_end().ends_with(['.'])
+                || text[..start].trim_end().ends_with("->");
+            match (!member)
+                .then(|| self.call(&local, &text, start, name, &mut Vec::new(), 0))
+                .flatten()
+            {
                 Some((expansion, mut end)) => {
                     // `REAL(f);` whose expansion ends with its own `;` or `}`: the second `;` is an empty
                     // declaration the grammar refuses
@@ -1304,6 +2078,21 @@ fn decoration(body: &str) -> bool {
                 None => return false,
             }
         }
+        // a calling convention, a word alone
+        if let Some(r) = [
+            "__cdecl",
+            "__stdcall",
+            "__fastcall",
+            "__vectorcall",
+            "__thiscall",
+        ]
+        .iter()
+        .find_map(|w| rest.strip_prefix(w))
+        .filter(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            rest = r.trim_start();
+            continue;
+        }
         let Some(open) = ["__attribute__", "__declspec"]
             .iter()
             .find_map(|w| rest.strip_prefix(w))
@@ -1345,6 +2134,29 @@ fn is_word(c: u8) -> bool {
 /// Where the string or character literal opening at `i` ends; a digit separator (`10'000`) is no literal.
 fn literal_end(b: &[u8], i: usize) -> usize {
     let q = b[i];
+    // a raw string, `R"delim( ... )delim"`, prefix or not (`u8R`, `LR`): to its closing, lines and quotes included
+    if q == b'"'
+        && i > 0
+        && b[i - 1] == b'R'
+        && (i < 2
+            || !is_word(b[i - 2])
+            || matches!(
+                &b[i.saturating_sub(3)..i - 1],
+                b"u8" | [_, b'u' | b'U' | b'L']
+            ))
+        && let Some(open) = b[i + 1..].iter().take(17).position(|&c| c == b'(')
+    {
+        let delim = &b[i + 1..i + 1 + open];
+        let mut close = Vec::with_capacity(delim.len() + 2);
+        close.push(b')');
+        close.extend_from_slice(delim);
+        close.push(b'"');
+        let from = i + 2 + open;
+        return b[from..]
+            .windows(close.len())
+            .position(|w| w == close.as_slice())
+            .map_or(b.len(), |e| from + e + close.len());
+    }
     if q == b'\'' {
         let mut k = i;
         while k > 0 && (is_word(b[k - 1]) || b[k - 1] == b'\'') {
@@ -1436,10 +2248,11 @@ fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String, bool)
     out
 }
 
-/// A name a project made up, to blank when it stands for nothing: in capitals (`EXPORT`), or with a capital or an
+/// A name a project made up, to blank when it stands for nothing: in capitals (`EXPORT`, `SI`), or with a capital or an
 /// underscore in it (`redisAtomic`, `__stored_key`); a plain word (`inline`, `const`) is the language's.
 fn made_up(n: &str) -> bool {
     is_macro_name(n)
+        || (n.len() == 2 && n.bytes().all(|b| b.is_ascii_uppercase()))
         || (n.len() >= 3 && (n.contains('_') || n.bytes().any(|b| b.is_ascii_uppercase())))
 }
 
@@ -1516,7 +2329,7 @@ fn attribute_body(body: &str) -> Body {
                 i += 1;
             }
             let w = &body[s..i];
-            if w == "__attribute__" || w == "__declspec" {
+            if matches!(w, "__attribute__" | "__declspec" | "__pragma" | "_Pragma") {
                 // the parenthesised group after it
                 while i < b.len() && b[i].is_ascii_whitespace() {
                     i += 1;

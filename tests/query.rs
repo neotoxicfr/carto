@@ -402,3 +402,29 @@ fn dead_branches_are_listed() {
     let j: serde_json::Value = serde_json::from_str(&carto(&root, &["dead", "--json"])).unwrap();
     assert_eq!(j["branches"].as_array().unwrap().len(), 6);
 }
+
+#[test]
+fn functions_kept_in_variables_are_used() {
+    let root = fixture("pointers", "held");
+    carto(&root, &["index"]);
+    for (f, by) in [
+        ("on_read", "ptr.c:5  pick"),
+        ("on_write", "ptr.c:5  pick"),
+        ("double", "ptr.rs:9  table"),
+        ("triple", "ptr.rs:9  table"),
+        ("onA", "ptr.go:7  Wire"),
+        ("onB", "ptr.go:7  Wire"),
+        ("onC", "ptr.go:7  Wire"),
+        ("handle_get", "ptr.py:13  routes"),
+        ("handle_put", "ptr.py:13  routes"),
+        ("handle_del", "ptr.py:13  routes"),
+        ("onOpen", "ptr.js:4  events"),
+        ("onClose", "ptr.js:4  events"),
+    ] {
+        assert_eq!(
+            carto(&root, &["callers", f]),
+            format!("{by}  (file)\n"),
+            "{f}"
+        );
+    }
+}

@@ -508,9 +508,13 @@ pub fn rebuild(
         }
         let (dir, fam) = (parent(&path), family(&lang));
         // production code never calls into tests
+        // a bare name passed as a value is a function: a method needs its type (`Self::f`, `Foo::bar`), Java and C#
+        // aside (`this::f`, a method group)
+        let bare_value = kind == "callback" && qual.is_none() && !matches!(fam, "java" | "csharp");
         let same: Vec<&Def> = defs
             .iter()
             .filter(|d| d.family == fam && targets(&kind, &d.kind) && (in_test || !d.test))
+            .filter(|d| !bare_value || d.kind == "function")
             .collect();
         // Rust: another crate only if this file imports it; by the crate its Cargo.toml names under that name
         // (a `path` dependency, perhaps renamed), else by crate name

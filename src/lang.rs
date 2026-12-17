@@ -75,6 +75,8 @@ const CALLBACK_C: &str = r#"
 (initializer_list (identifier) @name) @reference.callback
 (initializer_pair value: (identifier) @name) @reference.callback
 (assignment_expression right: (identifier) @name) @reference.callback
+(init_declarator value: (identifier) @name) @reference.callback
+(return_statement (identifier) @name) @reference.callback
 "#;
 
 const CALLBACK_RUST: &str = r#"
@@ -84,17 +86,33 @@ const CALLBACK_RUST: &str = r#"
 (tuple_pattern (identifier) @local)
 (for_expression pattern: (identifier) @local)
 (tuple_struct_pattern (identifier) @local)
+(field_pattern (shorthand_field_identifier) @local)
+(field_pattern pattern: (identifier) @local)
 (arguments (identifier) @name) @reference.callback
 (arguments (scoped_identifier name: (identifier) @name) @reference.callback)
 (field_initializer value: (identifier) @name) @reference.callback
+(let_declaration value: (identifier) @name) @reference.callback
+(assignment_expression right: (identifier) @name) @reference.callback
+(array_expression (identifier) @name) @reference.callback
+(tuple_expression (identifier) @name) @reference.callback
+(return_expression (identifier) @name) @reference.callback
+(static_item value: (identifier) @name) @reference.callback
+(const_item value: (identifier) @name) @reference.callback
 "#;
 
 const CALLBACK_GO: &str = r#"
 (parameter_declaration name: (identifier) @local)
 (short_var_declaration left: (expression_list (identifier) @local))
 (var_spec name: (identifier) @local)
+(const_spec name: (identifier) @local)
+(range_clause left: (expression_list (identifier) @local))
 (argument_list (identifier) @name) @reference.callback
 (keyed_element (literal_element (identifier) @name)) @reference.callback
+(literal_value (literal_element (identifier) @name)) @reference.callback
+(short_var_declaration right: (expression_list (identifier) @name)) @reference.callback
+(var_spec value: (expression_list (identifier) @name)) @reference.callback
+(assignment_statement right: (expression_list (identifier) @name)) @reference.callback
+(return_statement (expression_list (identifier) @name)) @reference.callback
 "#;
 
 const CALLBACK_PYTHON: &str = r#"
@@ -107,6 +125,12 @@ const CALLBACK_PYTHON: &str = r#"
 (argument_list (identifier) @name) @reference.callback
 (keyword_argument value: (identifier) @name) @reference.callback
 (keyword_argument value: (attribute attribute: (identifier) @name)) @reference.callback
+(assignment right: (identifier) @name) @reference.callback
+(list (identifier) @name) @reference.callback
+(tuple (identifier) @name) @reference.callback
+(set (identifier) @name) @reference.callback
+(pair value: (identifier) @name) @reference.callback
+(return_statement (identifier) @name) @reference.callback
 "#;
 
 const CALLBACK_JS: &str = r#"
@@ -118,12 +142,16 @@ const CALLBACK_JS: &str = r#"
 (arguments (member_expression object: (this) property: (property_identifier) @name)) @reference.callback
 (pair value: (identifier) @name) @reference.callback
 (assignment_expression right: (identifier) @name) @reference.callback
+(variable_declarator value: (identifier) @name) @reference.callback
+(array (identifier) @name) @reference.callback
+(return_statement (identifier) @name) @reference.callback
 "#;
 
 // C++'s references and range-for variables
 const LOCAL_CPP: &str = r#"
 (reference_declarator (identifier) @local)
 (for_range_loop declarator: (identifier) @local)
+(field_declaration declarator: (field_identifier) @local)
 "#;
 
 // JavaScript's parameters are bare identifiers; TypeScript wraps them (`required_parameter`)

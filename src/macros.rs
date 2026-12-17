@@ -184,6 +184,86 @@ impl Blank {
     }
 }
 
+/// Two readings of a file whose `#if`/`#else` halves do not parse together: every first branch kept, then every
+/// last one, the others blanked (lines kept); conditional directives blanked too, `#if 0` bodies always. `None`
+/// when no conditional has a second branch.
+pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
+    // each line: its byte range, and (directive?, the stack of (group, branch) it sits in)
+    type Line = (usize, usize, bool, Vec<(usize, usize)>);
+    let mut lines: Vec<Line> = Vec::new();
+    let mut branches: Vec<usize> = Vec::new(); // per group, how many
+    let mut zero: Vec<bool> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut at = 0;
+    let mut continued = false;
+    for line in src.split_inclusive(|&b| b == b'\n') {
+        let (start, end) = (at, at + line.len());
+        at = end;
+        let t = String::from_utf8_lossy(line);
+        let trimmed = t.trim_start();
+        let directive_word = trimmed.strip_prefix('#').map(|r| {
+            r.trim_start()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .next()
+                .unwrap_or("")
+        });
+        let mut directive = continued;
+        if !continued && let Some(w) = directive_word {
+            match w {
+                "if" | "ifdef" | "ifndef" => {
+                    let cond = trimmed[1..].trim_start()[w.len()..].trim();
+                    stack.push((branches.len(), 0));
+                    branches.push(1);
+                    zero.push(w == "if" && cond.split("//").next().unwrap_or("").trim() == "0");
+                    directive = true;
+                }
+                "else" | "elif" | "elifdef" | "elifndef" => {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 += 1;
+                        branches[top.0] += 1;
+                    }
+                    directive = true;
+                }
+                "endif" => {
+                    stack.pop();
+                    directive = true;
+                }
+                _ => {}
+            }
+        }
+        continued = directive && t.trim_end().ends_with('\\');
+        lines.push((start, end, directive, stack.clone()));
+    }
+    if !branches.iter().any(|&n| n > 1) {
+        return None;
+    }
+    let make = |last: bool| -> Vec<u8> {
+        let mut out = src.to_vec();
+        for (start, end, directive, stack) in &lines {
+            let active = !directive
+                && stack.iter().all(|&(g, b)| {
+                    let want = if zero[g] {
+                        1
+                    } else if last {
+                        branches[g] - 1
+                    } else {
+                        0
+                    };
+                    b == want
+                });
+            if !active {
+                for c in &mut out[*start..*end] {
+                    if *c != b'\n' {
+                        *c = b' ';
+                    }
+                }
+            }
+        }
+        out
+    };
+    Some([make(false), make(true)])
+}
+
 /// An all-capitals name of three characters or more: the macro convention, so that `inline` or `assert` stay.
 fn is_macro_name(n: &str) -> bool {
     n.len() >= 3
@@ -295,6 +375,17 @@ fn attribute_body(body: &str) -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conditional_halves_read_apart() {
+        let src = b"#ifndef A_H\n#ifdef _WIN32\nint f(void) {\n#else\nint f(int x) {\n#endif\n  return 0;\n}\n#if 0\nold();\n#endif\n#endif\n";
+        let [a, b] = variants(src).unwrap();
+        let s = |v: &[u8]| String::from_utf8(v.to_vec()).unwrap().replace(' ', "");
+        assert_eq!(s(&a), "\n\nintf(void){\n\n\n\nreturn0;\n}\n\n\n\n\n");
+        assert_eq!(s(&b), "\n\n\n\nintf(intx){\n\nreturn0;\n}\n\n\n\n\n");
+        assert_eq!(a.len(), src.len());
+        assert!(variants(b"#ifndef A\nint x;\n#endif\n").is_none());
+    }
 
     #[test]
     fn attribute_macros_are_blanked_in_place() {

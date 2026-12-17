@@ -78,6 +78,9 @@ pub fn neighbours(
             .collect::<Result<Vec<_>, _>>()?,
         );
     }
+    // a name defined twice (`#ifdef` halves, overloads): each caller once
+    let mut seen = HashSet::new();
+    out.retain(|h| seen.insert((h.path.clone(), h.line, h.name.clone(), h.conf.clone())));
     Ok(out)
 }
 
@@ -699,6 +702,8 @@ fn plausible(name: &str) -> bool {
     let entry = matches!(
         name,
         "main" | "init" | "setup" | "new" | "default" | "drop" | "fmt" | "from" | "into" | "deref"
+            // Windows' entry points
+            | "wmain" | "_tmain" | "WinMain" | "wWinMain" | "DllMain"
             // Go methods the standard library calls through an interface
             | "Error" | "String" | "Unwrap" | "Is" | "As" | "ServeHTTP" | "Read" | "Write" | "Close"
             | "Len" | "Less" | "Swap" | "Format" | "MarshalJSON" | "UnmarshalJSON" | "MarshalYAML"

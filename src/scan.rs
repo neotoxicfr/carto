@@ -842,6 +842,48 @@ fn shape(node: Node) -> (Option<String>, Option<Vec<u8>>) {
     )
 }
 
+/// One reading of a file from several (`#if` halves read apart): the one with the fewest errors, plus the
+/// definitions and references only the others hold. Lines and bytes are the same in all of them.
+pub fn merge(mut readings: Vec<Parsed>) -> Parsed {
+    readings.sort_by_key(|p| p.errors);
+    let mut it = readings.into_iter();
+    let mut base = it.next().unwrap_or_default();
+    for other in it {
+        let mut at: HashMap<(String, u32), usize> = base
+            .syms
+            .iter()
+            .enumerate()
+            .map(|(i, s)| ((s.name.clone(), s.line), i))
+            .collect();
+        let mut index = Vec::with_capacity(other.syms.len());
+        for s in other.syms {
+            let key = (s.name.clone(), s.line);
+            let i = *at.entry(key).or_insert_with(|| {
+                base.syms.push(s);
+                base.syms.len() - 1
+            });
+            index.push(i);
+        }
+        let seen: std::collections::HashSet<(String, u32, String)> = base
+            .refs
+            .iter()
+            .map(|r| (r.name.clone(), r.line, r.kind.clone()))
+            .collect();
+        for mut r in other.refs {
+            if !seen.contains(&(r.name.clone(), r.line, r.kind.clone())) {
+                r.src = r.src.map(|i| index[i]);
+                base.refs.push(r);
+            }
+        }
+        for u in other.uses {
+            if !base.uses.iter().any(|b| b.alias == u.alias) {
+                base.uses.push(u);
+            }
+        }
+    }
+    base
+}
+
 /// Tokens in a run that a copied fragment shares at least, and the winnowing window: any shared run of
 /// `FRAG_TOKENS + FRAG_WINDOW - 1` tokens leaves a fingerprint in both functions.
 const FRAG_TOKENS: usize = 40;

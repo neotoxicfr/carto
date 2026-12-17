@@ -444,3 +444,21 @@ fn fragments_copied_into_longer_functions() {
     );
     assert!(out.contains("\n1 fragments found"), "{out}");
 }
+
+#[test]
+fn ifdef_halves_are_read_apart() {
+    let root = fixture("halves", "read");
+    carto(&root, &["index"]);
+    let report = carto(&root, &["report"]);
+    assert!(
+        !report.contains("dev.c ("),
+        "dev.c read without errors: {report}"
+    );
+    let callers = carto(&root, &["callers", "helper"]);
+    assert!(callers.contains("open_device  (file)"), "{callers}");
+    let callers = carto(&root, &["callers", "open_device"]);
+    assert_eq!(callers, "dev.c:17  use_device  (file)\n");
+    // Windows' `wmain` is an entry point, never dead
+    let dead = carto(&root, &["dead"]);
+    assert!(!dead.contains("wmain"), "{dead}");
+}

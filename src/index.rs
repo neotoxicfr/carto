@@ -275,7 +275,30 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                 None => {
                     let blanked = c_like(&job.lang).then(|| blank.apply(&job.src)).flatten();
                     let src = blanked.as_deref().unwrap_or(&job.src);
-                    scan::parse(job.lang, src, parser, &queries[&job.lang]).unwrap_or_default()
+                    let q = &queries[&job.lang];
+                    let whole = scan::parse(job.lang, src, parser, q).unwrap_or_default();
+                    // C/C++ misread because of `#if`/`#else` halves: read each half apart, keep what they hold
+                    match c_like(&job.lang)
+                        .then_some(())
+                        .filter(|_| whole.errors > 0)
+                        .and_then(|_| crate::macros::variants(src))
+                    {
+                        Some(halves) => {
+                            let readings: Vec<Parsed> = halves
+                                .iter()
+                                .filter_map(|h| scan::parse(job.lang, h, parser, q).ok())
+                                .collect();
+                            if readings.iter().all(|r| r.errors >= whole.errors) {
+                                whole
+                            } else {
+                                let branches = whole.branches.clone();
+                                let mut p = scan::merge(readings);
+                                p.branches = branches;
+                                p
+                            }
+                        }
+                        None => whole,
+                    }
                 }
             };
             (job, skip, p)

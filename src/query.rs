@@ -454,36 +454,40 @@ pub fn dead(
                 .any(|p| c.2.len() > p.len() && c.2.starts_with(p.as_str()))
         })
         .collect();
-    let lead_ids: HashSet<i64> = leads.iter().map(|c| c.5).collect();
     // dead groups: code whose every caller is a lead or already in a group, along every link (ambiguous ones
     // too). A cycle nobody enters stays out: one false link (`x.frame()` taken for this file's `frame`) would
-    // otherwise sink a whole live subsystem whose entry carto cannot see
+    // otherwise sink a whole live subsystem whose entry carto cannot see. A member is no surer than its callers
     let mut callers: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
     let mut q = db.prepare("select src, dst from edges")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         callers.entry(r.get(1)?).or_default().push(r.get(0)?);
     }
-    let mut gone: HashSet<i64> = lead_ids.clone();
-    let mut group: Vec<&Cand> = Vec::new();
+    let mut gone: HashMap<i64, u32> = leads.iter().map(|c| (c.5, c.4)).collect();
+    let mut group: Vec<(&Cand, u32)> = Vec::new();
     loop {
         let before = gone.len();
         for c in all.iter().filter(|c| c.6 && worth(c)) {
-            if gone.contains(&c.5) {
+            if gone.contains_key(&c.5) {
                 continue;
             }
-            let dead_callers = callers.get(&c.5).is_some_and(|v| {
-                v.iter()
-                    .all(|s| s.is_some_and(|s| s == c.5 || gone.contains(&s)))
+            let Some(v) = callers.get(&c.5) else {
+                continue;
+            };
+            let mut score = c.4;
+            let all_dead = v.iter().all(|s| match s {
+                Some(s) if *s == c.5 => true,
+                Some(s) => gone.get(s).map(|&g| score = score.min(g)).is_some(),
+                None => false,
             });
-            if dead_callers {
-                gone.insert(c.5);
+            if all_dead {
+                gone.insert(c.5, score);
                 // written inside a lead: that lead already covers it
                 let inside = leads
                     .iter()
                     .any(|l| l.0 == c.0 && l.1 < c.1 && c.1 + c.3 <= l.1 + l.3);
                 if !inside {
-                    group.push(c);
+                    group.push((c, score));
                 }
             }
         }
@@ -491,22 +495,22 @@ pub fn dead(
             break;
         }
     }
-    let hit = |c: &Cand, why: &str| Hit {
+    let hit = |c: &Cand, score: u32, why: &str| Hit {
         path: c.0.clone(),
         line: c.1,
         name: c.2.clone(),
-        conf: format!("{} %, {} lines{why}", c.4, c.3),
+        conf: format!("{score} %, {} lines{why}", c.3),
     };
     let mut out: Vec<Hit> = leads
         .iter()
         .filter(|c| c.4 >= min)
-        .map(|c| hit(c, ""))
+        .map(|c| hit(c, c.4, ""))
         .collect();
     out.extend(
         group
             .iter()
-            .filter(|c| c.4 >= min)
-            .map(|c| hit(c, ", only called by dead code")),
+            .filter(|(_, s)| *s >= min)
+            .map(|(c, s)| hit(c, *s, ", only called by dead code")),
     );
     // surest first
     out.sort_by_cached_key(|h| {

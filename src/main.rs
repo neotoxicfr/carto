@@ -37,7 +37,8 @@ enum Cmd {
     /// Who calls it: `name`, `path:name` or a file's path.
     Callers {
         target: String,
-        /// Also the `ambiguous` links (a name several definitions share).
+        /// Also the uncertain links, marked `?`: `ambiguous` (a name several definitions share) and `weak` (the
+        /// function's name written in a string: a call by name, or only a mention).
         #[arg(long)]
         loose: bool,
     },
@@ -105,7 +106,38 @@ enum Cmd {
 
 fn print_hits(hits: &[query::Hit]) {
     for h in hits {
-        println!("{}:{}  {}  ({})", h.path, h.line, h.name, h.conf);
+        // uncertain links, shown by --loose
+        let mark = if matches!(h.conf.as_str(), "ambiguous" | "weak") {
+            " ?"
+        } else {
+            ""
+        };
+        println!("{}:{}  {}  ({}){mark}", h.path, h.line, h.name, h.conf);
+    }
+}
+
+/// With `--loose`, what only uncertain links (ambiguous, weak) reach: counted apart and marked `?` in lists.
+fn uncertain(
+    db: &rusqlite::Connection,
+    start: &[i64],
+    forward: bool,
+    depth: u32,
+    loose: bool,
+) -> anyhow::Result<Option<std::collections::HashMap<i64, u32>>> {
+    Ok(if loose {
+        Some(query::walk(db, start, forward, depth, false)?)
+    } else {
+        None
+    })
+}
+
+fn loose_note(seen: usize, sure: &Option<std::collections::HashMap<i64, u32>>) -> String {
+    match sure {
+        Some(s) => format!(
+            ", {} of them only through uncertain links (marked ?)",
+            seen - s.len()
+        ),
+        None => String::new(),
     }
 }
 
@@ -113,15 +145,20 @@ fn print_reached(
     db: &rusqlite::Connection,
     seen: &std::collections::HashMap<i64, u32>,
     list: bool,
+    sure: &Option<std::collections::HashMap<i64, u32>>,
 ) -> anyhow::Result<()> {
     if list {
         let mut v: Vec<_> = seen
             .iter()
-            .map(|(&id, &d)| Ok((query::describe(db, id)?, d)))
+            .map(|(&id, &d)| Ok((query::describe(db, id)?, d, id)))
             .collect::<anyhow::Result<_>>()?;
         v.sort();
-        for ((path, line, name), d) in v {
-            println!("{path}:{line}  {name}  (depth {d})");
+        for ((path, line, name), d, id) in v {
+            let mark = match sure {
+                Some(s) if !s.contains_key(&id) => " ?",
+                _ => "",
+            };
+            println!("{path}:{line}  {name}  (depth {d}){mark}");
         }
     } else {
         for (path, n) in query::by_file(db, seen)? {
@@ -180,12 +217,14 @@ fn main() -> anyhow::Result<()> {
             let db = db::open_existing(&root)?;
             let start = query::resolve_target(&db, &target)?;
             let seen = query::walk(&db, &start, false, depth, loose)?;
+            let sure = uncertain(&db, &start, false, depth, loose)?;
             println!(
-                "{} symbols in {} files can be affected (depth {depth})",
+                "{} symbols in {} files can be affected (depth {depth}){}",
                 seen.len() - start.len(),
-                query::by_file(&db, &seen)?.len()
+                query::by_file(&db, &seen)?.len(),
+                loose_note(seen.len(), &sure)
             );
-            print_reached(&db, &seen, true)?;
+            print_reached(&db, &seen, true, &sure)?;
         }
         Cmd::Reach {
             roots,
@@ -210,12 +249,14 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("root not found: {m}");
             }
             let seen = query::walk(&db, &start, true, depth, loose)?;
+            let sure = uncertain(&db, &start, true, depth, loose)?;
             println!(
-                "{} roots reach {} symbols (depth {depth})",
+                "{} roots reach {} symbols (depth {depth}){}",
                 start.len(),
-                seen.len()
+                seen.len(),
+                loose_note(seen.len(), &sure)
             );
-            print_reached(&db, &seen, list)?;
+            print_reached(&db, &seen, list, &sure)?;
         }
         Cmd::Why { target, loose } => {
             for l in query::why(&db::open_existing(&root)?, &root, &cfg, &target, loose)? {

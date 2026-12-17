@@ -163,6 +163,30 @@ fn config_scores_and_why() {
     let named = carto(&root, &["why", "told_about"]);
     assert!(named.contains("notes.md:1"), "{named}");
 
+    // a name in a string is a weak link: shown with --loose, never for a one-word name
+    let weak = carto(&root, &["callers", "run_by_name", "--loose"]);
+    assert!(weak.contains("mod/hook.js:1  boot  (weak) ?"), "{weak}");
+    assert!(!carto(&root, &["callers", "run_by_name"]).contains("weak"));
+    assert!(
+        carto(&root, &["callers", "fetch", "--loose"])
+            .trim()
+            .is_empty()
+    );
+    // ...and only boot() calls it, an exported (so maybe live) function: no surer than boot
+    assert!(
+        dead.contains("run_by_name  (70 %, 2 lines, only called by dead code)"),
+        "{dead}"
+    );
+
+    let impact = carto(&root, &["impact", "run_by_name", "--loose"]);
+    assert!(
+        impact.contains("1 of them only through uncertain links"),
+        "{impact}"
+    );
+    assert!(
+        impact.contains("mod/hook.js:1  boot  (depth 1) ?"),
+        "{impact}"
+    );
     // reach without a file starts from carto.conf's entries
     let reach = carto(&root, &["reach", "--list"]);
     assert!(reach.starts_with("1 roots reach 2 symbols"), "{reach}");

@@ -233,6 +233,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
     out.refs.retain(|r| {
         r.kind != "callback" || !(locals.contains(r.name.as_bytes()) || constant(&r.name))
     });
+    string_names(src, root, &mut out.refs);
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
     if lang == Lang::Rust {
@@ -545,6 +546,52 @@ fn count_errors(root: Node) -> u32 {
 }
 
 /// Each reference's source: the innermost definition whose bytes hold it.
+/// String literals that read as a function's name (`"stage_fetch"`, `"runAll"`): a call by name (`register`,
+/// `getattr`, a handler table), kept as a weak `string` reference. Only names of two words or more: `"name"` or
+/// `"open"` say nothing.
+fn string_names(src: &[u8], root: Node, out: &mut Vec<Ref>) {
+    let mut c = root.walk();
+    'walk: loop {
+        let n = c.node();
+        let stringy = n.kind().contains("string");
+        if stringy && n.byte_range().len() <= 66 {
+            let text = String::from_utf8_lossy(&src[n.byte_range()]);
+            let word = text
+                .trim_start_matches(|ch: char| "rRbBfFuU@$".contains(ch))
+                .trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == '`');
+            if name_like(word) {
+                out.push(Ref {
+                    name: word.to_owned(),
+                    kind: "string".to_owned(),
+                    qual: None,
+                    line: n.start_position().row as u32 + 1,
+                    // the reference's byte, kept until attach() runs
+                    src: Some(n.start_byte()),
+                });
+            }
+        }
+        if !stringy && c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+}
+
+fn name_like(w: &str) -> bool {
+    let b = w.as_bytes();
+    w.len() >= 5
+        && b[0].is_ascii_alphabetic()
+        && b.iter().all(|&x| x.is_ascii_alphanumeric() || x == b'_')
+        && b.iter().any(u8::is_ascii_lowercase)
+        && (w.contains('_')
+            || b.windows(2)
+                .any(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase()))
+}
+
 fn attach(p: &mut Parsed) {
     let mut order: Vec<usize> = (0..p.syms.len()).collect();
     order.sort_by_key(|&i| (p.syms[i].start, std::cmp::Reverse(p.syms[i].end)));

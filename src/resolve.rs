@@ -299,6 +299,23 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             continue;
         };
         let (path, lang, in_test): (String, String, bool) = (r.get(4)?, r.get(5)?, r.get(6)?);
+        // a name in a string: the one function of that name, in any language (a mod naming a host function).
+        // Not from tests: they quote names in their checks far more than they call by name
+        if kind == "string" {
+            if in_test {
+                continue;
+            }
+            let f: Vec<&Def> = defs
+                .iter()
+                .filter(|d| matches!(d.kind.as_str(), "function" | "method") && !d.test)
+                .collect();
+            if let [d] = f[..]
+                && Some(d.id) != src
+            {
+                ins.execute(params![src, file, d.id, kind, "weak"])?;
+            }
+            continue;
+        }
         let (dir, fam) = (parent(&path), family(&lang));
         // production code never calls into tests
         let same: Vec<&Def> = defs

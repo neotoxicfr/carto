@@ -44,3 +44,11 @@ def cycle_b():
 
 def told_about():
     return 5
+
+
+def run_by_name():
+    return 7
+
+
+def fetch():
+    return 8

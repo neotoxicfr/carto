@@ -317,3 +317,23 @@ fn c_macros_are_read_as_blank() {
         "lib.c:5  entry  (file)\n"
     );
 }
+
+#[test]
+fn rust_crates_by_their_dependencies() {
+    // two crates named `util`; the app depends on one as `util`, on the other renamed `tools`
+    let root = fixture("homonyms", "deps");
+    carto(&root, &["index"]);
+    assert_eq!(
+        carto(&root, &["callers", "a/util/src/lib.rs:helper"]),
+        "app/src/main.rs:5  main  (unique)\n"
+    );
+    assert_eq!(carto(&root, &["callers", "b/util/src/lib.rs:helper"]), "");
+    assert_eq!(
+        carto(&root, &["callers", "a/util/src/lib.rs:shared"]),
+        "app/src/main.rs:5  main  (unique)\n"
+    );
+    assert_eq!(
+        carto(&root, &["callers", "b/util/src/lib.rs:shared"]),
+        "app/src/extra.rs:3  run  (unique)\n"
+    );
+}

@@ -253,7 +253,7 @@ fn targets(ref_kind: &str, def_kind: &str) -> bool {
     }
 }
 
-pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
+pub fn rebuild(tx: &Transaction, deps: &crate::index::CrateDeps) -> anyhow::Result<()> {
     tx.execute("delete from edges", [])?;
     let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
     {
@@ -322,17 +322,23 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
             .iter()
             .filter(|d| d.family == fam && targets(&kind, &d.kind) && (in_test || !d.test))
             .collect();
-        // Rust: another crate only if this file imports it
+        // Rust: another crate only if this file imports it; by the crate its Cargo.toml names under that name
+        // (a `path` dependency, perhaps renamed), else by crate name
+        let own: Option<String> = r.get(10)?;
+        let own_deps = own.as_ref().and_then(|o| deps.get(o));
         let same: Vec<&Def> = if fam == "rust" {
-            let own: Option<String> = r.get(10)?;
             let imports: Option<String> = r.get(9)?;
             let imports = imports.unwrap_or_default();
             same.into_iter()
                 .filter(|d| match &d.krate {
                     None => true,
-                    Some(k) => {
-                        Some(k) == own.as_ref() || imports.split(' ').any(|i| i == crate_name(k))
-                    }
+                    Some(k) if Some(k) == own.as_ref() => true,
+                    Some(k) => match own_deps {
+                        Some(m) => imports
+                            .split(' ')
+                            .any(|i| m.get(i) == Some(&Some(k.clone()))),
+                        None => imports.split(' ').any(|i| i == crate_name(k)),
+                    },
                 })
                 .collect()
         } else {
@@ -365,10 +371,24 @@ pub fn rebuild(tx: &Transaction) -> anyhow::Result<()> {
         }
         let same: Vec<&Def> = match &qual {
             // Rust `module::f()`: a function of a file or folder of that name, else a library's (`fs::`, `mem::`)
-            Some(q) if fam == "rust" => same
-                .into_iter()
-                .filter(|d| d.owner.is_none() && module_of(d).any(|m| m == q))
-                .collect(),
+            Some(q) if fam == "rust" => {
+                // `alias::f()`: the crate the alias names, and that crate only
+                let named = own_deps.and_then(|m| m.get(q.as_str()));
+                same.into_iter()
+                    .filter(|d| {
+                        d.owner.is_none()
+                            && match named {
+                                Some(t) if d.krate.is_some() && d.krate != own => {
+                                    t.is_some()
+                                        && d.krate == *t
+                                        && module_of(d)
+                                            .any(|m| Some(m) == d.krate.as_deref().map(crate_name))
+                                }
+                                _ => module_of(d).any(|m| m == q),
+                            }
+                    })
+                    .collect()
+            }
             Some(_) => same.into_iter().filter(|d| d.owner.is_none()).collect(),
             None => same,
         };

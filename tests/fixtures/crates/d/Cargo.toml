@@ -1,2 +1,5 @@
 [package]
 name = "delta"
+
+[dependencies]
+alpha-core = { path = "../a" }

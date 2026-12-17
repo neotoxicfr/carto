@@ -72,6 +72,92 @@ fn cargo_name(toml: &str) -> Option<String> {
     lib.or(package)
 }
 
+/// Rust: per crate (`name@folder`), what its Cargo.toml lets it name: `use` name → the crate of the repository it
+/// is (a `path` dependency, renamed or not), or `None` for one from outside (crates.io, git). A crate whose
+/// Cargo.toml cannot be read is left out: its files keep linking by crate name.
+pub type CrateDeps = HashMap<String, HashMap<String, Option<String>>>;
+
+fn crate_deps(root: &Path, krates: &[String]) -> CrateDeps {
+    let read = |dir: &str| -> Option<toml::Table> {
+        std::fs::read_to_string(root.join(dir).join("Cargo.toml"))
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let by_dir: HashMap<&str, &String> = krates
+        .iter()
+        .map(|k| (k.split_once('@').map_or("", |(_, d)| d), k))
+        .collect();
+    let mut out = CrateDeps::new();
+    for k in krates {
+        let (name, dir) = k.split_once('@').unwrap_or((k, ""));
+        let Some(toml) = read(dir) else {
+            continue;
+        };
+        // the workspace above it, for `x = { workspace = true }`
+        let mut ws: Option<(String, toml::Table)> = None;
+        let mut d = Some(dir);
+        while let Some(cur) = d {
+            if let Some(t) = read(cur).filter(|t| t.contains_key("workspace")) {
+                ws = Some((cur.to_owned(), t));
+                break;
+            }
+            d = (!cur.is_empty()).then(|| cur.rsplit_once('/').map_or("", |(p, _)| p));
+        }
+        let ws_deps = ws.as_ref().and_then(|(d, t)| {
+            Some((
+                d.as_str(),
+                t.get("workspace")?.get("dependencies")?.as_table()?,
+            ))
+        });
+        let mut tables: Vec<&toml::Table> = Vec::new();
+        for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            tables.extend(toml.get(sec).and_then(|v| v.as_table()));
+            for t in toml
+                .get("target")
+                .and_then(|v| v.as_table())
+                .into_iter()
+                .flat_map(|t| t.values())
+            {
+                tables.extend(t.get(sec).and_then(|v| v.as_table()));
+            }
+        }
+        let mut deps: HashMap<String, Option<String>> = HashMap::new();
+        deps.insert(name.to_owned(), Some(k.clone()));
+        for (alias, spec) in tables.into_iter().flatten() {
+            let (base, spec) = match spec.get("workspace").and_then(|w| w.as_bool()) {
+                Some(true) => match ws_deps.and_then(|(d, t)| Some((d, t.get(alias)?))) {
+                    Some(found) => found,
+                    None => continue,
+                },
+                _ => (dir, spec),
+            };
+            let target = spec
+                .get("path")
+                .and_then(|p| p.as_str())
+                .and_then(|p| by_dir.get(join(base, p).as_str()).map(|k| (*k).clone()));
+            deps.insert(alias.replace('-', "_"), target);
+        }
+        out.insert(k.clone(), deps);
+    }
+    out
+}
+
+/// `dir/rel` with `.` and `..` resolved, `/` separated.
+fn join(dir: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for p in rel.split(['/', '\\']) {
+        match p {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
 /// The Rust crate a file is in, as `name@folder`: the nearest Cargo.toml above it that has a package.
 fn crate_of(root: &Path, path: &str, seen: &mut HashMap<String, Option<String>>) -> Option<String> {
     let mut dir = path;
@@ -213,9 +299,37 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         "insert or replace into meta(key, value) values ('exclude', ?1)",
         [exclude.join("\n")],
     )?;
-    let changed = !gone.is_empty() || !parsed.is_empty();
+    // Rust crates' dependencies: read again each run, the links rebuilt when they change
+    let krates: Vec<String> = tx
+        .prepare("select distinct krate from files where krate is not null order by krate")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let deps = crate_deps(root, &krates);
+    let mut print: Vec<String> = deps
+        .iter()
+        .map(|(k, d)| {
+            let mut d: Vec<String> = d
+                .iter()
+                .map(|(a, t)| format!("{a}={}", t.as_deref().unwrap_or("")))
+                .collect();
+            d.sort();
+            format!("{k}:{}", d.join(","))
+        })
+        .collect();
+    print.sort();
+    let print = print.join("\n");
+    let before: Option<String> = tx
+        .query_row("select value from meta where key = 'deps'", [], |r| {
+            r.get(0)
+        })
+        .ok();
+    tx.execute(
+        "insert or replace into meta(key, value) values ('deps', ?1)",
+        [&print],
+    )?;
+    let changed = !gone.is_empty() || !parsed.is_empty() || before.as_ref() != Some(&print);
     if changed {
-        crate::resolve::rebuild(&tx)?;
+        crate::resolve::rebuild(&tx, &deps)?;
     }
     tx.commit()?;
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0));

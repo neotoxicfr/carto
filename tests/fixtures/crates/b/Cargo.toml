@@ -1,2 +1,5 @@
 [package]
 name = "beta"
+
+[dependencies]
+alpha-core = { path = "../a" }

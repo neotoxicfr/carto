@@ -435,9 +435,10 @@ fn main() -> anyhow::Result<()> {
                     .iter()
                     .map(|(g, pct)| serde_json::json!({"similarity": pct, "members": hits_json(g)}))
                     .collect();
+                let fragments: Vec<_> = d.fragments.iter().map(|p| hits_json(p)).collect();
                 print_json(
                     &serde_json::json!({"identical": groups(&d.exact), "renamed": groups(&d.renamed),
-                    "near": near}),
+                    "near": near, "fragments": fragments}),
                 );
                 return Ok(());
             }
@@ -461,6 +462,14 @@ fn main() -> anyhow::Result<()> {
             for (g, pct) in &d.near {
                 println!("\n{pct} % alike or more");
                 print_hits(g);
+            }
+            println!(
+                "\n{} fragments found in two functions (6 lines or more, not the whole function)",
+                d.fragments.len()
+            );
+            for p in &d.fragments {
+                println!();
+                print_hits(p);
             }
         }
     }

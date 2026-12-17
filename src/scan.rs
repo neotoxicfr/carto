@@ -35,6 +35,9 @@ pub struct Sym {
     pub shape: Option<String>,
     /// MinHash of the body's token 5-grams (`SIG` values): close for a copy with a few lines changed.
     pub sig: Option<Vec<u8>>,
+    /// Fingerprints of the body's token runs, for a fragment copied into another function: (hash, first line,
+    /// last line).
+    pub frags: Vec<(i64, u32, u32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +497,11 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
             };
             // under 10 lines, near copies are mostly the same idiom (a `match` to a name, a getter)
             let sig = sig.filter(|_| lines >= 10);
+            let frags = if body.is_some() && lines >= 10 {
+                fragments(src, node)
+            } else {
+                Vec::new()
+            };
             let public = is_public(lang, src, node, &text);
             out.syms.push(Sym {
                 name: text,
@@ -510,6 +518,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
                 body,
                 shape,
                 sig,
+                frags,
             });
         } else {
             // JavaScript tags `x.f()` by its arguments: the call is around them
@@ -831,6 +840,79 @@ fn shape(node: Node) -> (Option<String>, Option<Vec<u8>>) {
         Some(shape),
         Some(sig.iter().flat_map(|v| v.to_le_bytes()).collect()),
     )
+}
+
+/// Tokens in a run that a copied fragment shares at least, and the winnowing window: any shared run of
+/// `FRAG_TOKENS + FRAG_WINDOW - 1` tokens leaves a fingerprint in both functions.
+const FRAG_TOKENS: usize = 40;
+const FRAG_WINDOW: usize = 24;
+
+/// Winnowed fingerprints of a body's runs of `FRAG_TOKENS` tokens (names kept, values set aside), each with the
+/// lines it spans.
+fn fragments(src: &[u8], node: Node) -> Vec<(i64, u32, u32)> {
+    let mut toks: Vec<(u64, u32)> = Vec::new();
+    let fnv = |b: &[u8]| {
+        b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| {
+            (h ^ x as u64).wrapping_mul(0x100_0000_01b3)
+        })
+    };
+    let mut c = node.walk();
+    'walk: loop {
+        let n = c.node();
+        let kind = n.kind();
+        let value =
+            (kind.contains("literal") && !kind.starts_with("func") && !kind.starts_with("compo"))
+                || kind.contains("string")
+                || kind.contains("number")
+                || kind == "char";
+        let row = n.start_position().row as u32 + 1;
+        if kind.contains("comment") {
+        } else if value {
+            toks.push((fnv(b"$L"), row));
+        } else if n.child_count() == 0 {
+            let t = if kind.contains("identifier") {
+                &src[n.byte_range()]
+            } else {
+                kind.as_bytes()
+            };
+            toks.push((fnv(t), row));
+        }
+        if !value && !kind.contains("comment") && c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() || c.node() == node {
+                break 'walk;
+            }
+        }
+    }
+    if toks.len() < FRAG_TOKENS + FRAG_WINDOW {
+        return Vec::new();
+    }
+    let grams: Vec<u64> = toks
+        .windows(FRAG_TOKENS)
+        .map(|w| {
+            w.iter()
+                .fold(0u64, |h, t| h.rotate_left(5) ^ t.0)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        })
+        .collect();
+    let mut out: Vec<(i64, u32, u32)> = Vec::new();
+    let mut last = usize::MAX;
+    for (s, w) in grams.windows(FRAG_WINDOW).enumerate() {
+        // the rightmost smallest hash of each window
+        let i = s + w
+            .iter()
+            .enumerate()
+            .rev()
+            .min_by_key(|(_, h)| **h)
+            .map_or(0, |(i, _)| i);
+        if i != last {
+            last = i;
+            out.push((grams[i] as i64, toks[i].1, toks[i + FRAG_TOKENS - 1].1));
+        }
+    }
+    out
 }
 
 fn body_hash(src: &[u8], node: Node, name: &str) -> String {

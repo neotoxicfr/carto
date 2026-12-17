@@ -428,3 +428,19 @@ fn functions_kept_in_variables_are_used() {
         );
     }
 }
+
+#[test]
+fn fragments_copied_into_longer_functions() {
+    let root = fixture("fragments", "dupes");
+    carto(&root, &["index"]);
+    let out = carto(&root, &["dupes"]);
+    let frags = out.split("fragments found").nth(1).unwrap_or("");
+    assert!(
+        frags.contains("a.c:")
+            && frags.contains("  score  (lines ")
+            && frags.contains("b.c:")
+            && frags.contains("  report  (lines "),
+        "{out}"
+    );
+    assert!(out.contains("\n1 fragments found"), "{out}");
+}

@@ -753,6 +753,131 @@ pub struct Dupes {
     pub renamed: Vec<Vec<Hit>>,
     /// Families of near copies, with the lowest similarity between two linked members (%).
     pub near: Vec<(Vec<Hit>, u32)>,
+    /// A run of code found in two functions (at least one longer than the run): each side's lines.
+    pub fragments: Vec<[Hit; 2]>,
+}
+
+/// Runs of code shared by two functions that are not copies of each other as a whole: a fragment pasted into a
+/// longer function. Production code only; a run must span `min_lines` lines on both sides.
+fn fragments(
+    db: &Connection,
+    min_lines: i64,
+    grouped: &HashSet<(&str, i64, &str, i64)>,
+) -> anyhow::Result<Vec<[Hit; 2]>> {
+    struct S {
+        path: String,
+        name: String,
+        line: i64,
+        end: i64,
+    }
+    let mut syms: HashMap<i64, S> = HashMap::new();
+    let mut by_hash: HashMap<i64, Vec<(i64, i64, i64)>> = HashMap::new();
+    let mut q = db.prepare(
+        "select s.frags, s.id, f.path, s.name, s.line, s.end_line from symbols s join files f on f.id = s.file \
+         where s.frags is not null and not s.test and not f.test",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let sym: i64 = r.get(1)?;
+        let blob: Vec<u8> = r.get(0)?;
+        for c in blob.as_chunks::<16>().0 {
+            let h = i64::from_le_bytes(c[..8].try_into()?);
+            let a = u32::from_le_bytes(c[8..12].try_into()?);
+            let b = u32::from_le_bytes(c[12..].try_into()?);
+            by_hash
+                .entry(h)
+                .or_default()
+                .push((sym, a.into(), b.into()));
+        }
+        syms.insert(
+            sym,
+            S {
+                path: r.get(2)?,
+                name: r.get(3)?,
+                line: r.get(4)?,
+                end: r.get(5)?,
+            },
+        );
+    }
+    // pair of functions → the lines each shared run covers in both
+    // a run's first and last lines in one function, then in the other
+    type Run = (i64, i64, i64, i64);
+    let mut pairs: HashMap<(i64, i64), Vec<Run>> = HashMap::new();
+    for group in by_hash.values() {
+        let mut ids: Vec<i64> = group.iter().map(|g| g.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        // boilerplate found everywhere says nothing
+        if ids.len() < 2 || ids.len() > 6 {
+            continue;
+        }
+        for (i, a) in group.iter().enumerate() {
+            for b in &group[i + 1..] {
+                if a.0 == b.0 {
+                    continue;
+                }
+                let (a, b) = if a.0 < b.0 { (a, b) } else { (b, a) };
+                pairs
+                    .entry((a.0, b.0))
+                    .or_default()
+                    .push((a.1, a.2, b.1, b.2));
+            }
+        }
+    }
+    let mut out: Vec<([Hit; 2], i64)> = Vec::new();
+    for ((ia, ib), mut runs) in pairs {
+        let (sa, sb) = (&syms[&ia], &syms[&ib]);
+        // already a pair of copies above
+        if grouped.contains(&(sa.path.as_str(), sa.line, sb.path.as_str(), sb.line))
+            || grouped.contains(&(sb.path.as_str(), sb.line, sa.path.as_str(), sa.line))
+        {
+            continue;
+        }
+        // one inside the other (a closure in its function) is the same code
+        if sa.path == sb.path
+            && ((sa.line <= sb.line && sb.end <= sa.end)
+                || (sb.line <= sa.line && sa.end <= sb.end))
+        {
+            continue;
+        }
+        // shared runs one after the other on both sides make one fragment
+        runs.sort_unstable();
+        let mut cur: Option<(i64, i64, i64, i64)> = None;
+        let mut best: Vec<(i64, i64, i64, i64)> = Vec::new();
+        for r in runs {
+            cur = match cur {
+                Some(c) if r.0 <= c.1 + 2 && r.2 >= c.2 && r.2 <= c.3 + 2 => {
+                    Some((c.0, c.1.max(r.1), c.2, c.3.max(r.3)))
+                }
+                Some(c) => {
+                    best.push(c);
+                    Some(r)
+                }
+                None => Some(r),
+            };
+        }
+        best.extend(cur);
+        for (a0, a1, b0, b1) in best {
+            let (la, lb) = (a1 - a0 + 1, b1 - b0 + 1);
+            let whole = |s: &S, n: i64| n * 10 >= (s.end - s.line + 1) * 9;
+            // a whole function copied is for the groups above
+            if la < min_lines || lb < min_lines || (whole(sa, la) && whole(sb, lb)) {
+                continue;
+            }
+            let hit = |s: &S, from: i64, to: i64| Hit {
+                path: s.path.clone(),
+                line: from,
+                name: s.name.clone(),
+                conf: format!("lines {from}-{to}"),
+            };
+            out.push(([hit(sa, a0, a1), hit(sb, b0, b1)], la.max(lb)));
+        }
+    }
+    out.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| (&a.0[0].path, a.0[0].line).cmp(&(&b.0[0].path, b.0[0].line)))
+    });
+    Ok(out.into_iter().map(|(h, _)| h).collect())
 }
 
 /// Share of equal MinHash values for two bodies to count as near copies (an estimate of their similarity).
@@ -892,11 +1017,26 @@ pub fn dupes(db: &Connection) -> anyhow::Result<Dupes> {
     near.retain(|f| f.0.len() <= FAMILY);
     // most code to save first
     near.sort_by(|a, b| b.2.cmp(&a.2).then(a.0[0].path.cmp(&b.0[0].path)));
-    let near = near.into_iter().map(|(v, pct, _)| (v, pct)).collect();
+    let near: Vec<(Vec<Hit>, u32)> = near.into_iter().map(|(v, pct, _)| (v, pct)).collect();
+    let renamed: Vec<Vec<Hit>> = renamed.into_iter().map(|(_, v)| v).collect();
+    let mut grouped = HashSet::new();
+    for g in exact
+        .iter()
+        .chain(&renamed)
+        .chain(near.iter().map(|(g, _)| g))
+    {
+        for a in g {
+            for b in g {
+                grouped.insert((a.path.as_str(), a.line, b.path.as_str(), b.line));
+            }
+        }
+    }
+    let fragments = fragments(db, 6, &grouped)?;
     Ok(Dupes {
         exact,
-        renamed: renamed.into_iter().map(|(_, v)| v).collect(),
+        renamed,
         near,
+        fragments,
     })
 }
 

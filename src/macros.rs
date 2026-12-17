@@ -137,7 +137,7 @@ impl Blank {
         while i < src.len() {
             let b = src[i];
             if b == b'\n' {
-                directive = directive && i > 0 && src[i - 1] == b'\\';
+                directive = directive && continues(src, i);
                 line_start = true;
                 i += 1;
                 continue;
@@ -499,7 +499,7 @@ impl Expander {
         while i < b.len() {
             let c = b[i];
             if c == b'\n' {
-                directive = directive && i > 0 && b[i - 1] == b'\\';
+                directive = directive && continues(b, i);
                 line_start = true;
                 out.push('\n');
                 i += 1;
@@ -512,18 +512,21 @@ impl Expander {
                     directive = true;
                     // the whole directive, continuation lines included
                     let mut e = i;
-                    while let Some(n) = text[e..].find('\n').map(|n| e + n) {
-                        if n > 0 && b[n - 1] == b'\\' {
-                            e = n + 1;
-                        } else {
-                            e = n;
-                            break;
-                        }
-                        if e >= b.len() {
-                            break;
+                    loop {
+                        match text[e..].find('\n').map(|n| e + n) {
+                            Some(n) if continues(b, n) => e = n + 1,
+                            Some(n) => {
+                                e = n;
+                                break;
+                            }
+                            // the file's last line, with no line break after it
+                            None => {
+                                e = b.len();
+                                break;
+                            }
                         }
                     }
-                    let line = &text[i..e.max(i).min(b.len()).max(i)];
+                    let line = &text[i..e.clamp(i, b.len())];
                     let rest = line[1..].trim_start();
                     if let Some(r) = rest.strip_prefix("undef") {
                         local.insert(r.trim().to_owned(), None);
@@ -780,7 +783,7 @@ fn block_macros(text: &str) -> Option<String> {
     while i < b.len() {
         let c = b[i];
         if c == b'\n' {
-            directive = directive && i > 0 && b[i - 1] == b'\\';
+            directive = directive && continues(b, i);
             line_start = i + 1;
             out.push('\n');
             i += 1;
@@ -904,6 +907,16 @@ fn initializer(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the line break at `at` is escaped (`\` before it, a Windows `\r` between them allowed).
+fn continues(b: &[u8], at: usize) -> bool {
+    let end = if at > 0 && b[at - 1] == b'\r' {
+        at - 1
+    } else {
+        at
+    };
+    end > 0 && b[end - 1] == b'\\'
 }
 
 fn is_word(c: u8) -> bool {
@@ -1143,6 +1156,28 @@ mod tests {
             out(s),
             "void TEST_CASE() {\n  if (SUBCASE(\"s\")) {\n    run();\n  }\n}\n\nint x = MAX(1, 2);\n"
         );
+    }
+
+    #[test]
+    fn windows_line_breaks() {
+        let e = Expander::new(std::iter::empty(), &[]);
+        let src = b"#define REG(n) \\
+    reg(#n, RM_ ## n)
+void f(void) {
+    REG(Alloc);
+}
+";
+        let out = String::from_utf8(e.apply(src).unwrap()).unwrap();
+        assert!(out.contains("reg(\"Alloc\", RM_Alloc);"), "{out}");
+    }
+
+    #[test]
+    fn directive_on_the_last_line() {
+        let e = Expander::new(std::iter::empty(), &[]);
+        let srcs: [&[u8]; 4] = [b"int a;\n#endif", b"#", b"#define F(x) x \\", b"F(1);\n#"];
+        for src in srcs {
+            let _ = e.apply(src);
+        }
     }
 
     #[test]

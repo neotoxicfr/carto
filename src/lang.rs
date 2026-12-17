@@ -77,6 +77,8 @@ const CALLBACK_C: &str = r#"
 (assignment_expression right: (identifier) @name) @reference.callback
 (init_declarator value: (identifier) @name) @reference.callback
 (return_statement (identifier) @name) @reference.callback
+(cast_expression value: (identifier) @name) @reference.callback
+(initializer_list (pointer_expression argument: (identifier) @name)) @reference.callback
 "#;
 
 const CALLBACK_RUST: &str = r#"
@@ -180,6 +182,26 @@ const BASH: &str = r#"
 "#;
 
 impl Lang {
+    /// The language a script's `#!` line names (`#!/usr/bin/env bash`, `#!/usr/bin/python3`, `#!/usr/bin/env -S node`).
+    pub fn of_shebang(head: &[u8]) -> Option<Lang> {
+        let line = head.strip_prefix(b"#!")?.split(|&b| b == b'\n').next()?;
+        let line = String::from_utf8_lossy(line);
+        let mut words = line
+            .split_whitespace()
+            .map(|w| w.rsplit('/').next().unwrap_or(w));
+        let mut prog = words.next()?;
+        while prog == "env" || prog.starts_with('-') {
+            prog = words.next()?;
+        }
+        let prog = prog.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        Some(match prog {
+            "sh" | "bash" | "dash" | "ksh" | "zsh" => Lang::Bash,
+            "python" | "pypy" => Lang::Python,
+            "node" | "nodejs" => Lang::JavaScript,
+            _ => return None,
+        })
+    }
+
     /// The language of a file name, by extension; `None` for anything carto does not read.
     pub fn of(path: &str) -> Option<Lang> {
         let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
@@ -286,5 +308,19 @@ mod tests {
         assert_eq!(Lang::of("x.h"), Some(Lang::Cpp));
         assert_eq!(Lang::of("README.md"), None);
         assert_eq!(Lang::of("Makefile"), None);
+        assert_eq!(
+            Lang::of_shebang(b"#!/usr/bin/env bash\nx"),
+            Some(Lang::Bash)
+        );
+        assert_eq!(
+            Lang::of_shebang(b"#!/usr/bin/python3.12 -u\n"),
+            Some(Lang::Python)
+        );
+        assert_eq!(
+            Lang::of_shebang(b"#!/usr/bin/env -S node --x"),
+            Some(Lang::JavaScript)
+        );
+        assert_eq!(Lang::of_shebang(b"#!/usr/bin/perl"), None);
+        assert_eq!(Lang::of_shebang(b"all: x"), None);
     }
 }

@@ -604,3 +604,36 @@ fn macro_aliases_lists_and_cplusplus_guards() {
         );
     }
 }
+
+#[test]
+fn frameworks_call_what_they_mark() {
+    let root = fixture("frameworks", "frameworks");
+    carto(&root, &["index"]);
+    let dead = carto(&root, &["dead"]);
+    // notes (`@Deprecated`, `[Obsolete]`) say nothing of a caller: still leads
+    assert!(
+        dead.contains("unusedOld") && dead.contains("UnusedLegacy"),
+        "{dead}"
+    );
+    for alive in [
+        "thing",                  // @Bean
+        "isHandler",              // @Override: the base class calls it
+        "setLocations",           // a setter of a class a framework binds
+        "setDepth",               // the same, in a nested class
+        "runsInDocker",           // src/dockerTest/: tests
+        "GetItems",               // [HttpGet]
+        "Java_com_x_Engine_init", // JNIEXPORT
+        "registered",             // passed through casts
+        "onCancel",               // in an object the function returns
+        "onDone",
+        "onClickInner", // a named function used as a value
+        "holdReady",    // jquery-1.7.2.js: a library's copy, not read
+    ] {
+        assert!(!dead.contains(alive), "{alive} listed dead: {dead}");
+    } // JavaScript with Flow types, read with the TypeScript grammar
+    assert_eq!(
+        carto(&root, &["callers", "helperFlow"]),
+        "web/js/typed.js:3  typed  (file)
+"
+    );
+}

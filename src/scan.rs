@@ -403,6 +403,23 @@ fn rust_imports(src: &[u8]) -> Vec<String> {
     out
 }
 
+/// A library copied into the repository, by a JavaScript file's name: a version in it (`jquery-1.7.2.js`) or
+/// `.min.js`.
+pub fn vendored(path: &str) -> Option<&'static str> {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let stem = file.strip_suffix(".js")?;
+    let stem = stem.strip_suffix(".min").unwrap_or(stem);
+    let version = {
+        stem.split(['-', '@']).skip(1).any(|v| {
+            let v = v.strip_prefix('v').unwrap_or(v);
+            v.split('.').count() >= 2
+                && v.split('.')
+                    .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    (version || file.ends_with(".min.js")).then_some("a library's copy")
+}
+
 /// Why a file is listed without being parsed.
 pub fn skip_reason(src: &[u8]) -> Option<&'static str> {
     if src.len() > MAX_BYTES {
@@ -443,6 +460,23 @@ pub fn is_test_path(path: &str) -> bool {
         || file.starts_with("test_")
         || file.ends_with("_test.py")
         || [".test.", ".spec."].iter().any(|m| file.contains(m))
+        // camelCase: Gradle source sets (`src/dockerTest/`, `src/testFixtures/`), Java and C# test classes
+        // (`FooTest.java`, `FooTests.cs`, `FooIT.java`)
+        || {
+            let parts: Vec<&str> = path.split('/').collect();
+            let (file, dirs) = parts.split_last().unwrap_or((&"", &[]));
+            let stem = file.split('.').next().unwrap_or_default();
+            let camel = |w: &str, end: &str| {
+                w.len() > end.len()
+                    && w.ends_with(end)
+                    && w[..w.len() - end.len()].ends_with(|c: char| c.is_ascii_alphanumeric())
+            };
+            dirs.iter().any(|d| {
+                camel(d, "Test") || camel(d, "Tests") || (d.starts_with("test") && d[4..].starts_with(|c: char| c.is_ascii_uppercase()))
+            }) || camel(stem, "Test")
+                || camel(stem, "Tests")
+                || camel(stem, "IT")
+        }
 }
 
 pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyhow::Result<Parsed> {
@@ -780,6 +814,93 @@ fn abstract_methods(lang: Lang, src: &[u8], root: Node) -> Vec<String> {
     out
 }
 
+/// Annotations and attributes that only note something about a method: any other says a framework calls it
+/// (`@Override` included: the base class does).
+const NOTES: &[&str] = &[
+    "AggressiveInlining",
+    "AllowNull",
+    "Beta",
+    "CLSCompliant",
+    "CanIgnoreReturnValue",
+    "CheckForNull",
+    "CheckReturnValue",
+    "Conditional",
+    "Contract",
+    "DebuggerHidden",
+    "DebuggerNonUserCode",
+    "DebuggerStepThrough",
+    "Deprecated",
+    "DoesNotReturn",
+    "DynamicDependency",
+    "DynamicallyAccessedMembers",
+    "EditorBrowsable",
+    "ExcludeFromCodeCoverage",
+    "Experimental",
+    "ForOverride",
+    "FunctionalInterface",
+    "GuardedBy",
+    "GwtCompatible",
+    "GwtIncompatible",
+    "InlineMe",
+    "J2ObjCIncompatible",
+    "J2ktIncompatible",
+    "MaybeNull",
+    "MaybeNullWhen",
+    "MethodImpl",
+    "MustBeClosed",
+    "NonNull",
+    "Nonnull",
+    "NotNull",
+    "NotNullIfNotNull",
+    "NotNullWhen",
+    "Nullable",
+    "Obsolete",
+    "ParametricNullness",
+    "Pure",
+    "RequiresUnreferencedCode",
+    "SafeVarargs",
+    "SkipLocalsInit",
+    "SupportedOSPlatform",
+    "SuppressMessage",
+    "SuppressWarnings",
+    "UnsupportedOSPlatform",
+    "VisibleForTesting",
+];
+
+/// A Java annotation or a C# attribute on the method that is not one of [`NOTES`].
+fn annotated(src: &[u8], node: Node) -> bool {
+    let mut c = node.walk();
+    node.children(&mut c).any(|k| {
+        let mut w = k.walk();
+        let marks: Vec<Node> = match k.kind() {
+            "modifiers" => k
+                .children(&mut w)
+                .filter(|a| a.kind().ends_with("annotation"))
+                .collect(),
+            "attribute_list" => k
+                .children(&mut w)
+                .filter(|a| a.kind() == "attribute")
+                .collect(),
+            _ => return false,
+        };
+        marks.into_iter().any(|a| {
+            let name = a
+                .child_by_field_name("name")
+                .map(|n| String::from_utf8_lossy(&src[n.byte_range()]).into_owned())
+                .unwrap_or_default();
+            let name = name.rsplit('.').next().unwrap_or(&name);
+            let name = name.strip_suffix("Attribute").unwrap_or(name);
+            !name.is_empty() && !NOTES.contains(&name)
+        })
+    })
+}
+
+/// A function Java calls by its name (JNI): `Java_<class>_<method>`, `JNI_OnLoad`, `JNI_OnUnload`.
+fn jni(head: &str) -> bool {
+    head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.starts_with("Java_") || w == "JNI_OnLoad" || w == "JNI_OnUnload")
+}
+
 fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
     match lang {
         // fn in `impl Trait for Type { ... }`
@@ -789,14 +910,19 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
             .is_some_and(|i| i.kind() == "impl_item" && i.child_by_field_name("trait").is_some()),
         Lang::Cpp | Lang::CSharp => {
             let h = head(src, node);
+            // `[HttpGet]`, `[Fact]`: an attribute other than a note says a framework calls it; `Java_...`: Java does
             h.contains("override")
+                || (lang == Lang::CSharp && annotated(src, node))
+                || jni(&h)
                 || h.contains("__attribute__((constructor")
                 || h.contains("__attribute__((destructor")
         }
         // run before main by the C runtime
         Lang::C => {
             let h = head(src, node);
-            h.contains("__attribute__((constructor") || h.contains("__attribute__((destructor")
+            h.contains("__attribute__((constructor")
+                || h.contains("__attribute__((destructor")
+                || jni(&h)
         }
         // `//export f` (cgo) and `//go:linkname f`: called by name from C or from another package
         Lang::Go => {
@@ -819,18 +945,40 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
                             && !t.contains(".setter")
                     })
             }),
-        Lang::Java => before(src, node, 60).contains("@Override"),
+        // an annotation other than a note (`@Bean`, `@Test`, `@GetMapping`): a framework calls it
+        // and a getter or setter of a class a framework binds (`@ConfigurationProperties`, `@Entity`)
+        Lang::Java => {
+            annotated(src, node) || {
+                let name = node
+                    .child_by_field_name("name")
+                    .map(|n| String::from_utf8_lossy(&src[n.byte_range()]).into_owned())
+                    .unwrap_or_default();
+                let accessor = ["get", "set", "is"].iter().any(|p| {
+                    name.strip_prefix(p)
+                        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_uppercase()))
+                });
+                accessor
+                    && std::iter::successors(node.parent(), |p| p.parent())
+                        .filter(|p| {
+                            p.kind() == "class_declaration" || p.kind() == "record_declaration"
+                        })
+                        .any(|c| annotated(src, c))
+            }
+        }
         // `(function name() { ... })(...)`: called where it is written; `(function name() { ... })` alone at the
         // top of a file: the file's value, called by whoever evaluates it
-        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => node
-            .parent()
-            .filter(|p| p.kind() == "parenthesized_expression")
-            .and_then(|p| p.parent())
-            .is_some_and(|c| {
-                c.kind() == "call_expression"
-                    || (c.kind() == "expression_statement"
-                        && c.parent().is_some_and(|f| f.kind() == "program"))
-            }),
+        // A named function expression (`return function onClick() {...}`): its name is seen only inside it, the
+        // function is a value. A function in an object literal that is returned, passed or exported
+        // (`return { onCancel: () => ... }`): reached through that object.
+        Lang::JavaScript | Lang::TypeScript | Lang::Tsx => {
+            node.kind() == "function_expression"
+                || (matches!(node.kind(), "pair" | "method_definition")
+                    && node
+                        .parent()
+                        .filter(|o| o.kind() == "object")
+                        .and_then(|o| o.parent())
+                        .is_some_and(|p| p.kind() != "variable_declarator"))
+        }
         _ => false,
     }
 }

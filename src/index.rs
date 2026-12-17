@@ -42,7 +42,18 @@ pub fn walk(root: &Path, exclude: &[String]) -> anyhow::Result<Vec<(String, Lang
             continue;
         }
         let rel = scan::rel(root, e.path());
-        if let Some(l) = Lang::of(&rel) {
+        // a script without an extension: by its `#!` line
+        let lang = Lang::of(&rel).or_else(|| {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            if name.contains('.') {
+                return None;
+            }
+            let mut head = [0u8; 128];
+            let n =
+                std::io::Read::read(&mut std::fs::File::open(e.path()).ok()?, &mut head).ok()?;
+            Lang::of_shebang(&head[..n])
+        });
+        if let Some(l) = lang {
             out.push((rel, l));
         }
     }
@@ -463,8 +474,9 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
     let parsed: Vec<(Job, Option<&str>, Parsed)> = jobs
         .into_par_iter()
         .map_init(Parser::new, |parser, job| {
-            let skip = scan::skip_reason(&job.src);
-            let mut p = match skip {
+            let skip = scan::skip_reason(&job.src).or_else(|| scan::vendored(&job.path));
+            // a file carto trips on is left out, not the whole index
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match skip {
                 Some(_) => Parsed::default(),
                 None => {
                     // `#ifdef __cplusplus` settled as the language's compiler does, then the macros read as blank
@@ -476,6 +488,16 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     let src = blanked.as_deref().unwrap_or(src);
                     let q = &queries[&job.lang];
                     let whole = scan::parse(job.lang, src, parser, q).unwrap_or_default();
+                    // JavaScript with Flow types (`x: number`, `type T = ...`): the TypeScript grammar reads them
+                    let whole = match job.lang {
+                        Lang::JavaScript if whole.errors > 0 => {
+                            match scan::parse(Lang::Tsx, src, parser, &queries[&Lang::Tsx]) {
+                                Ok(t) if t.errors < whole.errors => t,
+                                _ => whole,
+                            }
+                        }
+                        _ => whole,
+                    };
                     // the repository's macros expanded, when that reads at least as well
                     let expanded = c_like(&job.lang)
                         .then(|| expand.apply(src))
@@ -515,6 +537,13 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                         }
                         None => whole,
                     }
+                }
+            }));
+            let (skip, mut p) = match read {
+                Ok(p) => (skip, p),
+                Err(_) => {
+                    eprintln!("carto: {} left out: carto failed to read it", job.path);
+                    (Some("failed to read"), Parsed::default())
                 }
             };
             if skip.is_none() && c_like(&job.lang) {

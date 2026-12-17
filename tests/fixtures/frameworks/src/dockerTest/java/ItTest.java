@@ -1,0 +1,3 @@
+class ItTest {
+  void runsInDocker() {}
+}

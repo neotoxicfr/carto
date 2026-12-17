@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 /// Bumped whenever the tables, the queries or the link rules change: an older map is dropped and read again.
-const VERSION: i64 = 38;
+const VERSION: i64 = 46;
 
 const SCHEMA: &str = "
 pragma journal_mode = wal;

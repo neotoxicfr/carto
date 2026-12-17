@@ -100,6 +100,12 @@ impl Blank {
             .map(|n| (n.into_bytes(), false))
             .collect();
         names.extend(conf.iter().map(|n| (n.clone().into_bytes(), true)));
+        // compiler attributes the grammar takes in some places only (`int x __attribute__((unused));`)
+        names.extend(
+            GNU.iter()
+                .chain(TYPEOF)
+                .map(|n| (n.as_bytes().to_vec(), true)),
+        );
         let mut list: Vec<String> = names
             .iter()
             .map(|(n, args)| {
@@ -153,7 +159,26 @@ impl Blank {
             let Some(&args) = self.names.get(&src[start..i]) else {
                 continue;
             };
+            // an attribute that says who runs the function (`constructor`, `cleanup(f)`) stays: carto reads it
+            let gnu = GNU.iter().any(|g| g.as_bytes() == &src[start..i]);
+            if gnu {
+                let end = src[i..]
+                    .iter()
+                    .position(|&c| c == b';' || c == b'{')
+                    .map_or(src.len(), |e| i + e);
+                let args = String::from_utf8_lossy(&src[i..end]);
+                if ["constructor", "destructor", "cleanup"]
+                    .iter()
+                    .any(|k| args.contains(k))
+                {
+                    continue;
+                }
+            }
             out[start..i].fill(b' ');
+            // `__typeof__(x)`, a type the C grammar does not know: read as a pointer
+            if TYPEOF.iter().any(|g| g.as_bytes() == &src[start..i]) {
+                out[start..start + 5].copy_from_slice(b"void*");
+            }
             changed = true;
             if args {
                 let mut j = i;
@@ -183,6 +208,11 @@ impl Blank {
         changed.then_some(out)
     }
 }
+
+/// Compiler attributes, blanked with their `(( ... ))`.
+const GNU: &[&str] = &["__attribute__", "__attribute", "__declspec"];
+/// `typeof` and its spellings (C23, GNU): blanked with its `( ... )`, `void*` in its place.
+const TYPEOF: &[&str] = &["__typeof__", "__typeof", "typeof"];
 
 /// Two readings of a file whose `#if`/`#else` halves do not parse together: every first branch kept, then every
 /// last one, the others blanked (lines kept); conditional directives blanked too, `#if 0` bodies always. `None`
@@ -302,6 +332,9 @@ impl Expander {
         let defs: HashMap<String, Macro> = seen
             .into_iter()
             .filter(|(n, _)| !conf.contains(n))
+            // `vkCmdDraw(...)` named like the function it stands for: only in the file that defines it, other
+            // files may define the function itself
+            .filter(|(n, _)| !n.bytes().any(|b| b.is_ascii_lowercase()))
             .filter_map(|(n, d)| {
                 let (params, variadic, body) = d?;
                 (body.len() <= 4000).then_some((
@@ -334,32 +367,9 @@ impl Expander {
 
     /// `src` with the macros expanded, or `None` when it uses none.
     pub fn apply(&self, src: &[u8]) -> Option<Vec<u8>> {
-        // the file's own macros first: a name defined in several files means each file's own
+        // the file's own macros as the preprocessor sees them: from their `#define` on, until an `#undef`;
+        // `None`: not a macro with parameters here, whatever other files say
         let mut local: HashMap<String, Option<Macro>> = HashMap::new();
-        for (n, params, variadic, body) in function_defines(src) {
-            let m = Macro {
-                params,
-                variadic,
-                body,
-            };
-            match local.get(&n) {
-                None => {
-                    local.insert(n, Some(m));
-                }
-                Some(Some(o))
-                    if o.params == m.params && o.variadic == m.variadic && o.body == m.body => {}
-                Some(_) => {
-                    local.insert(n, None);
-                }
-            }
-        }
-        let local: HashMap<String, Macro> = local
-            .into_iter()
-            .filter_map(|(n, m)| Some((n, m?)))
-            .collect();
-        if self.defs.is_empty() && local.is_empty() {
-            return None;
-        }
         let text = String::from_utf8_lossy(src);
         let mut out = String::with_capacity(text.len());
         let mut changed = false;
@@ -378,7 +388,49 @@ impl Expander {
             }
             if line_start && !c.is_ascii_whitespace() {
                 line_start = false;
-                directive = c == b'#';
+                // a directive's continuation line stays in it
+                if !directive && c == b'#' {
+                    directive = true;
+                    // the whole directive, continuation lines included
+                    let mut e = i;
+                    while let Some(n) = text[e..].find('\n').map(|n| e + n) {
+                        if n > 0 && b[n - 1] == b'\\' {
+                            e = n + 1;
+                        } else {
+                            e = n;
+                            break;
+                        }
+                        if e >= b.len() {
+                            break;
+                        }
+                    }
+                    let line = &text[i..e.max(i).min(b.len()).max(i)];
+                    let rest = line[1..].trim_start();
+                    if let Some(r) = rest.strip_prefix("undef") {
+                        local.insert(r.trim().to_owned(), None);
+                    } else if let Some(r) = rest.strip_prefix("define") {
+                        match function_defines(line.as_bytes()).into_iter().next() {
+                            Some((n, params, variadic, body)) => {
+                                local.insert(
+                                    n,
+                                    Some(Macro {
+                                        params,
+                                        variadic,
+                                        body,
+                                    }),
+                                );
+                            }
+                            None => {
+                                let n: String = r
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                    .collect();
+                                local.insert(n, None);
+                            }
+                        }
+                    }
+                }
             }
             // comments and literals as they are
             let skip = if directive {
@@ -410,7 +462,17 @@ impl Expander {
             }
             let name = &text[start..i];
             match self.call(&local, &text, start, name, &mut Vec::new(), 0) {
-                Some((expansion, end)) => {
+                Some((expansion, mut end)) => {
+                    // `REAL(f);` whose expansion ends with its own `;` or `}`: the second `;` is an empty
+                    // declaration the grammar refuses
+                    let tail = expansion.trim_end();
+                    if tail.ends_with([';', '}']) {
+                        let after =
+                            text[end..].len() - text[end..].trim_start_matches([' ', '\t']).len();
+                        if text[end + after..].starts_with(';') {
+                            end += after + 1;
+                        }
+                    }
                     let breaks = text[start..end].matches('\n').count();
                     out.push_str(&expansion);
                     out.extend(std::iter::repeat_n('\n', breaks));
@@ -422,20 +484,30 @@ impl Expander {
                 None => out.push_str(name),
             }
         }
+        let out = match block_macros(&out) {
+            Some(o) => {
+                changed = true;
+                o
+            }
+            None => out,
+        };
         changed.then(|| out.into_bytes())
     }
 
     /// The expansion of the call to `name` at `start` in `text` (one line), and where the call ends.
     fn call(
         &self,
-        local: &HashMap<String, Macro>,
+        local: &HashMap<String, Option<Macro>>,
         text: &str,
         start: usize,
         name: &str,
         active: &mut Vec<String>,
         depth: u32,
     ) -> Option<(String, usize)> {
-        let m = local.get(name).or_else(|| self.defs.get(name))?;
+        let m = match local.get(name) {
+            Some(m) => m.as_ref()?,
+            None => self.defs.get(name)?,
+        };
         if depth > 4 || active.iter().any(|a| a == name) {
             return None;
         }
@@ -572,6 +644,126 @@ impl Expander {
         active.pop();
         Some((out, k))
     }
+}
+
+/// Macros carto does not know (from a header it does not read, such as a test framework's) used as the head of a
+/// block: `TEST_CASE("name") { ... }` at the start of a line becomes `void TEST_CASE() { ... }`, a function;
+/// `SUBCASE("x") { ... }` further in becomes `if (SUBCASE("x")) { ... }`; one alone on a line at its start
+/// (`LS_SELF_MAIN(run)`, declarations it writes) is blanked. Lines are kept. `None` when there is none.
+fn block_macros(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut i = 0;
+    let mut line_start = 0;
+    let mut directive = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            directive = directive && i > 0 && b[i - 1] == b'\\';
+            line_start = i + 1;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if text[line_start..i].trim().is_empty() && c == b'#' {
+            directive = true;
+        }
+        let skip = if directive {
+            None
+        } else if text[i..].starts_with("//") {
+            Some(text[i..].find('\n').map_or(b.len(), |e| i + e))
+        } else if text[i..].starts_with("/*") {
+            Some(text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2))
+        } else if c == b'"' || c == b'\'' {
+            Some(literal_end(b, i))
+        } else {
+            None
+        };
+        if let Some(end) = skip {
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        let word_start =
+            !directive && (c.is_ascii_uppercase() || c == b'_') && (i == 0 || !is_word(b[i - 1]));
+        if !word_start {
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_word(b[i]) {
+            i += 1;
+        }
+        let name = &text[start..i];
+        let caps = name.len() >= 3
+            && name.bytes().any(|x| x.is_ascii_uppercase())
+            && !name.bytes().any(|x| x.is_ascii_lowercase());
+        // its `(...)`, then what follows
+        let mut j = i;
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        let close = (caps && b.get(j) == Some(&b'(')).then(|| {
+            let mut level = 0;
+            let mut k = j;
+            while k < b.len() {
+                match b[k] {
+                    b'"' | b'\'' => {
+                        k = literal_end(b, k);
+                        continue;
+                    }
+                    b'(' => level += 1,
+                    b')' => {
+                        level -= 1;
+                        if level == 0 {
+                            return Some(k + 1);
+                        }
+                    }
+                    b'{' | b'}' | b';' => return None,
+                    _ => {}
+                }
+                k += 1;
+            }
+            None
+        });
+        let Some(Some(end)) = close else {
+            out.push_str(name);
+            continue;
+        };
+        let mut n = end;
+        while n < b.len() && b[n].is_ascii_whitespace() {
+            n += 1;
+        }
+        let first = text[line_start..start].trim().is_empty();
+        let at_column0 = start == line_start;
+        let breaks = text[start..end].matches('\n').count();
+        let call = text[start..end].replace('\n', " ");
+        let replaced = if b.get(n) == Some(&b'{') && at_column0 {
+            Some(format!("void {name}()"))
+        } else if b.get(n) == Some(&b'{') && first {
+            Some(format!("if ({call})"))
+        } else if at_column0
+            && (n >= b.len() || text[end..n].contains('\n'))
+            && b.get(n) != Some(&b'#')
+        {
+            Some(String::new())
+        } else {
+            None
+        };
+        match replaced {
+            Some(r) => {
+                out.push_str(&r);
+                out.extend(std::iter::repeat_n('\n', breaks));
+                changed = true;
+                i = end;
+            }
+            None => out.push_str(name),
+        }
+    }
+    changed.then_some(out)
 }
 
 fn is_word(c: u8) -> bool {
@@ -787,6 +979,33 @@ mod tests {
     }
 
     #[test]
+    fn macros_in_reading_order_and_unknown_blocks() {
+        let e = Expander::new(std::iter::empty(), &[]);
+        let out = |s: &str| String::from_utf8(e.apply(s.as_bytes()).unwrap()).unwrap();
+        // what a `#define` says holds until the next one or an `#undef`
+        let s = "#define F(x) a(x)\nF(1);\n#undef F\nF(0);\n#define F(x) \\\n  b(x)\nF(2);\n";
+        let o = out(s);
+        assert!(
+            o.contains("\na(1);\n") && o.contains("\nF(0);\n") && o.contains("\nb(2);\n"),
+            "{o}"
+        );
+        assert_eq!(o.lines().count(), s.lines().count());
+        // a directive's continuation lines are its own, never expanded
+        let s = "#define F(x) a(x)\n#define G(x) \\\n  F(x)\nG(3);\n";
+        let o = out(s);
+        assert!(o.contains("\\\n  F(x)\n") && o.ends_with("a(3);\n"), "{o}");
+        // an expansion that ends a declaration takes the `;` after the call
+        let s = "#define DECL(n) int n;\nDECL(a);\nDECL(b) ;\n";
+        assert!(out(s).ends_with("\nint a;\nint b;\n"), "{}", out(s));
+        // a test framework's macros, not read: blocks become a function and an `if`, a lone call goes
+        let s = "TEST_CASE(\"t\") {\n  SUBCASE(\"s\") {\n    run();\n  }\n}\nLS_MAIN(run)\nint x = MAX(1, 2);\n";
+        assert_eq!(
+            out(s),
+            "void TEST_CASE() {\n  if (SUBCASE(\"s\")) {\n    run();\n  }\n}\n\nint x = MAX(1, 2);\n"
+        );
+    }
+
+    #[test]
     fn conditional_halves_read_apart() {
         let src = b"#ifndef A_H\n#ifdef _WIN32\nint f(void) {\n#else\nint f(int x) {\n#endif\n  return 0;\n}\n#if 0\nold();\n#endif\n#endif\n";
         let [a, b] = variants(src).unwrap();
@@ -795,6 +1014,24 @@ mod tests {
         assert_eq!(s(&b), "\n\n\n\nintf(intx){\n\nreturn0;\n}\n\n\n\n\n");
         assert_eq!(a.len(), src.len());
         assert!(variants(b"#ifndef A\nint x;\n#endif\n").is_none());
+    }
+
+    #[test]
+    fn compiler_attributes_and_typeof() {
+        let b = Blank::new(std::iter::empty(), &[]);
+        let out = |s: &str| String::from_utf8(b.apply(s.as_bytes()).unwrap()).unwrap();
+        let s = "static int x __attribute__((unused));\n__typeof__(&f) g = 0;\n";
+        let o = out(s);
+        assert_eq!(o.len(), s.len());
+        assert_eq!(
+            o.split_whitespace().collect::<Vec<_>>(),
+            ["static", "int", "x", ";", "void*", "g", "=", "0;"]
+        );
+        // who runs it stays written
+        assert!(
+            b.apply(b"__attribute__((constructor)) static void init(void) {}\n")
+                .is_none()
+        );
     }
 
     #[test]

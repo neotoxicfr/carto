@@ -472,7 +472,11 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     let q = &queries[&job.lang];
                     let whole = scan::parse(job.lang, src, parser, q).unwrap_or_default();
                     // the repository's macros expanded, when that reads at least as well
-                    let expanded = c_like(&job.lang).then(|| expand.apply(src)).flatten();
+                    let expanded = c_like(&job.lang)
+                        .then(|| expand.apply(src))
+                        .flatten()
+                        // what the expansions brought in (`__attribute__((unused))`), blanked as well
+                        .map(|e| blank.apply(&e).unwrap_or(e));
                     let (src, whole) = match expanded {
                         Some(e) => match scan::parse(job.lang, &e, parser, q) {
                             Ok(p) if p.errors <= whole.errors => (std::borrow::Cow::Owned(e), p),
@@ -496,8 +500,11 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                                 whole
                             } else {
                                 let branches = whole.branches.clone();
+                                // a half still misread leaves its part of the file misread
+                                let worst = readings.iter().map(|r| r.errors).max().unwrap_or(0);
                                 let mut p = scan::merge(readings);
                                 p.branches = branches;
+                                p.errors = worst.min(whole.errors);
                                 p
                             }
                         }

@@ -383,10 +383,6 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 }
             }
         }
-        if directive {
-            i += 1;
-            continue;
-        }
         if src[i..].starts_with(b"//") {
             i = src[i..]
                 .iter()
@@ -394,11 +390,35 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                 .map_or(src.len(), |e| i + e);
             continue;
         }
+        // (in a directive too: one that runs on past its line keeps the directive on)
         if src[i..].starts_with(b"/*") {
             i = src[i + 2..]
                 .windows(2)
                 .position(|w| w == b"*/")
                 .map_or(src.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        if directive {
+            i += 1;
+            continue;
+        }
+        // a call through a pointer to a member, `(this->*f)(x)`, `(o.*f)(x)`: read as a member's
+        if c == b'*'
+            && i > 0
+            && (src[i - 1] == b'.'
+                && i > 1
+                && ((is_word(src[i - 2]) && {
+                    let w = src[..i - 1]
+                        .iter()
+                        .rposition(|&b| !is_word(b))
+                        .map_or(0, |p| p + 1);
+                    !src[w].is_ascii_digit()
+                }) || matches!(src[i - 2], b')' | b']'))
+                || (src[i - 1] == b'>' && i > 1 && src[i - 2] == b'-'))
+        {
+            out[i] = b' ';
+            changed = true;
+            i += 1;
             continue;
         }
         // a pointer to a member, `Id Defs::*`, `R (T::*)(A)`: a plain pointer, the class's name gone
@@ -466,6 +486,31 @@ fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
                             _ => {}
                         }
                         k += 1;
+                    }
+                }
+                // `x = decltype(x){}`: a value of that type, read as `(x){}`
+                b"decltype"
+                    if src.get(e) == Some(&b'(')
+                        && !matches!(before.last(), None | Some(b';' | b'{' | b'}')) =>
+                {
+                    let mut depth = 0;
+                    let mut k = e;
+                    while k < src.len() {
+                        match src[k] {
+                            b'(' => depth += 1,
+                            b')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if src.get(k + 1) == Some(&b'{') {
+                        out[i..e].fill(b' ');
+                        changed = true;
                     }
                 }
                 // `a ? b : throw e`: the grammar takes no throw there, the expression stays
@@ -750,9 +795,7 @@ fn included_pieces(src: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         if line_start && c == b'#' {
-            let e = (i..src.len())
-                .find(|&k| src[k] == b'\n' && !continues(src, k))
-                .unwrap_or(src.len());
+            let e = directive_end(src, i);
             let w = src[i + 1..e].trim_ascii_start();
             if w.starts_with(b"if") {
                 branches.push(open.clone());
@@ -775,7 +818,31 @@ fn included_pieces(src: &[u8]) -> Option<Vec<u8>> {
                                 .get(before.len().wrapping_sub(7))
                                 .is_some_and(|&b| is_word(b)))
                         || matches!(after.first(), Some(b';' | b',' | b')')));
-                if expr {
+                // a name the piece ends (`return Shader::` then the piece), or the function it calls (`();` after)
+                let name = open.iter().any(|&(_, body)| body)
+                    && (before.ends_with(b"::")
+                        || before.ends_with(b".")
+                        || before.ends_with(b"->")
+                        || {
+                            let mut depth = 0;
+                            let close = after.iter().position(|&b| {
+                                depth += match b {
+                                    b'(' => 1,
+                                    b')' => -1,
+                                    _ => 0,
+                                };
+                                depth == 0
+                            });
+                            after.starts_with(b"(")
+                                && matches!(before.last(), Some(b';' | b'{' | b'}'))
+                                && close.is_some_and(|z| {
+                                    after[z + 1..].trim_ascii_start().starts_with(b";")
+                                })
+                        });
+                if name && put(&mut out, (i, e, 0), b"_") {
+                    changed = true;
+                    piece = None;
+                } else if expr {
                     // the parentheses open before the piece, and those closed after it, to the statement's end
                     let mut left = 0i32;
                     for &b in before.iter().rev() {
@@ -810,6 +877,58 @@ fn included_pieces(src: &[u8]) -> Option<Vec<u8>> {
                     if put(&mut out, (i, e, 0), &fill) {
                         changed = true;
                         piece = None;
+                    }
+                } else if !open.iter().any(|&(_, body)| body) && (i == 0 || src[i - 1] == b'\n') {
+                    // outside any function, a piece that ends with a head: of a declaration (`);` after it,
+                    // `int <piece>(`), or of a function whose body follows, indented, to a `}` at column 0
+                    // (`void <piece>(){`); named after the piece, a word of its file name
+                    let file = &w[7..].trim_ascii_start()[1..];
+                    let file = &file[..file.iter().position(|&b| b == b'"').unwrap_or(file.len())];
+                    let base = &file[file.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1)..];
+                    let stem: Vec<u8> = base
+                        [..base.iter().position(|&b| b == b'.').unwrap_or(base.len())]
+                        .iter()
+                        .map(|&b| if is_word(b) { b } else { b'_' })
+                        .collect();
+                    let at = src.len() - after.len();
+                    let indented = at > 0 && src[at - 1] != b'\n';
+                    // the first line after that starts at column 0 with code: a `}`
+                    let closes = src[at..]
+                        .split(|&b| b == b'\n')
+                        .skip(1)
+                        .find(|l| {
+                            l.first().is_some_and(|&b| !b.is_ascii_whitespace())
+                                && !l.starts_with(b"#")
+                                && !l.starts_with(b"//")
+                                && !l.starts_with(b"/*")
+                        })
+                        .is_some_and(|l| l.starts_with(b"}"));
+                    let mut fill = Vec::new();
+                    if !stem.is_empty() && !stem[0].is_ascii_digit() {
+                        if after.starts_with(b")") {
+                            let mut depth = 0i32;
+                            let mut right = 0;
+                            for &b in after {
+                                match b {
+                                    b';' | b'{' | b'}' => break,
+                                    b'(' => depth += 1,
+                                    b')' if depth == 0 => right += 1,
+                                    b')' => depth -= 1,
+                                    _ => {}
+                                }
+                            }
+                            fill = [b"int ".as_slice(), &stem].concat();
+                            fill.extend(std::iter::repeat_n(b'(', right));
+                        } else if open.is_empty() && indented && closes {
+                            fill = [b"void ".as_slice(), &stem, b"(){"].concat();
+                        }
+                    }
+                    if put(&mut out, (i, e, 0), &fill) {
+                        changed = true;
+                        piece = None;
+                        if fill.ends_with(b"{") {
+                            open.push((false, true));
+                        }
                     }
                 }
             }
@@ -961,42 +1080,39 @@ pub fn list_directives(src: &[u8]) -> Option<Vec<u8>> {
         if line_start && !c.is_ascii_whitespace() {
             line_start = false;
             if open.last() != Some(&true)
-                && let Some(e) = lone_macro(src, i)
+                && let Some((e, call)) = lone_macro(src, i)
             {
-                out[i..e].fill(b' ');
+                if call {
+                    // one byte to the left, the `;` after: `AME(X);`
+                    out.copy_within(i + 1..e, i);
+                    out[e - 1] = b';';
+                } else {
+                    let w = (i..e).find(|&k| !is_word(src[k])).unwrap_or(e);
+                    out[i..w].fill(b' ');
+                }
                 changed = true;
                 i = e;
                 continue;
             }
             if c == b'#' {
-                let mut e = i;
-                loop {
-                    match src[e..].iter().position(|&b| b == b'\n').map(|n| e + n) {
-                        Some(n) if continues(src, n) => e = n + 1,
-                        Some(n) => {
-                            e = n;
-                            break;
-                        }
-                        None => {
-                            e = src.len();
-                            break;
-                        }
+                let e = directive_end(src, i);
+                // a `/* */` before a line's `\` in a directive on several lines: the grammar ends the directive
+                // there, so it goes (`{K, V}, /* note */ \` in a macro's list)
+                if src[i..e].windows(2).any(|w| w == b"\\\n" || w == b"\\\r") {
+                    let mut k = i;
+                    while let Some(a) = src[k..e].windows(2).position(|w| w == b"/*").map(|a| k + a)
+                    {
+                        let z = src[a + 2..e]
+                            .windows(2)
+                            .position(|w| w == b"*/")
+                            .map_or(e, |z| a + 4 + z);
+                        out[a..z]
+                            .iter_mut()
+                            .filter(|b| !matches!(**b, b'\n' | b'\r' | b'\\'))
+                            .for_each(|b| *b = b' ');
+                        changed = true;
+                        k = z;
                     }
-                }
-                // a comment that opens on the line and ends further down (`#ifndef X /* ...\n ... */`)
-                if let Some(a) = src[i..e].windows(2).position(|w| w == b"/*").map(|a| i + a)
-                    && let Some(z) = src[a + 2..]
-                        .windows(2)
-                        .position(|w| w == b"*/")
-                        .map(|z| a + 4 + z)
-                    && z > e
-                {
-                    out[a..z]
-                        .iter_mut()
-                        .filter(|b| **b != b'\n')
-                        .for_each(|b| *b = b' ');
-                    changed = true;
-                    e = z;
                 }
                 if open.last() == Some(&true) {
                     out[i..e]
@@ -1127,10 +1243,12 @@ fn same_but_names(
         })
 }
 
-/// A line of one name in capitals between statements (`STUB_ALL`), once macros are expanded: a macro that declares,
-/// read as nothing. Not a return type over its function's line (`HANDLE WINAPI` then `f(...)`). Its end.
-fn lone_macro(src: &[u8], i: usize) -> Option<usize> {
-    let e = (i..src.len())
+/// A line of one name in capitals between statements, once macros are expanded: `STUB_ALL` (a macro that declares,
+/// read as nothing), `SCOPE_EXIT {` (its block stays, a block of its own), `DEFINE_HANDLE(X)` with no `;` (read as a
+/// call, the `;` put after it). Not a return type over its function's line (`HANDLE WINAPI` then `f(...)`), nor a
+/// call that heads a block (`TEST(x) {`). Where it ends, and whether it is a call.
+fn lone_macro(src: &[u8], i: usize) -> Option<(usize, bool)> {
+    let mut e = (i..src.len())
         .find(|&k| !is_word(src[k]))
         .unwrap_or(src.len());
     if !is_macro_name(&String::from_utf8_lossy(&src[i..e]))
@@ -1142,16 +1260,61 @@ fn lone_macro(src: &[u8], i: usize) -> Option<usize> {
         .iter()
         .position(|&b| b == b'\n')
         .map_or(src.len(), |n| e + n);
+    let mut call = false;
+    if src[e..end].trim_ascii_start().starts_with(b"(") {
+        let mut depth = 0;
+        let mut k = e;
+        while k < end {
+            match src[k] {
+                b'"' | b'\'' => {
+                    k = literal_end(src, k);
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= end {
+            return None;
+        }
+        e = k + 1;
+        call = true;
+    }
     let rest = src[e..end].trim_ascii();
-    if !(rest.is_empty() || rest.starts_with(b"//")) {
+    let block = !call && rest.starts_with(b"{");
+    if !(rest.is_empty() || rest.starts_with(b"//") || block) {
         return None;
     }
-    let next = src[e..].trim_ascii_start();
+    if block {
+        return Some((e, false));
+    }
+    let next = src[end..].trim_ascii_start();
     let w = next.iter().position(|&b| !is_word(b)).unwrap_or(next.len());
     let declarator = w > 0
         && next[w..].trim_ascii_start().starts_with(b"(")
-        && !is_macro_name(&String::from_utf8_lossy(&next[..w]));
-    (!declarator && !next.starts_with(b"*")).then_some(e)
+        && !is_macro_name(&String::from_utf8_lossy(&next[..w]))
+        && !matches!(
+            &next[..w],
+            b"if"
+                | b"while"
+                | b"for"
+                | b"switch"
+                | b"return"
+                | b"sizeof"
+                | b"do"
+                | b"static_assert"
+        );
+    let follows = next
+        .first()
+        .is_none_or(|&b| is_word(b) || matches!(b, b'#' | b'}' | b'/' | b'['));
+    (!declarator && follows).then_some((e, call))
 }
 
 /// `src` without the spaces and comments at its end, `// line` ones included.
@@ -1220,7 +1383,8 @@ fn list(src: &[u8], at: usize, from: usize) -> bool {
             b')' | b']' | b'}' if depth == 0 => return false,
             b')' | b']' | b'}' => depth -= 1,
             b',' if depth == 0 => return true,
-            b';' => return false,
+            // (a `;` in a lambda's body, `(f = [] { g(); }, true)`, is the lambda's)
+            b';' if depth == 0 => return false,
             _ => {}
         }
         k += 1;
@@ -1371,6 +1535,7 @@ pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut at = 0;
     let mut continued = false;
+    let mut comment = false; // a directive's `/* */` still open at the line's end: the next lines are the directive's
     for line in src.split_inclusive(|&b| b == b'\n') {
         let (start, end) = (at, at + line.len());
         at = end;
@@ -1408,7 +1573,25 @@ pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
                 _ => {}
             }
         }
-        continued = directive && t.trim_end().ends_with('\\');
+        comment = directive && {
+            let mut k = 0;
+            let mut open = comment;
+            while k < line.len() {
+                if open && line[k..].starts_with(b"*/") {
+                    open = false;
+                    k += 2;
+                } else if !open && line[k..].starts_with(b"/*") {
+                    open = true;
+                    k += 2;
+                } else if !open && line[k..].starts_with(b"//") {
+                    break;
+                } else {
+                    k += 1;
+                }
+            }
+            open
+        };
+        continued = directive && (comment || t.trim_end().ends_with('\\'));
         lines.push((start, end, directive, stack.clone()));
     }
     // with no `#else` either, the halves are one: the file without its `#if` lines (`{ "dict", #endif ... }`, a
@@ -1576,21 +1759,7 @@ impl Expander {
                 if !directive && c == b'#' {
                     directive = true;
                     // the whole directive, continuation lines included
-                    let mut e = i;
-                    loop {
-                        match text[e..].find('\n').map(|n| e + n) {
-                            Some(n) if continues(b, n) => e = n + 1,
-                            Some(n) => {
-                                e = n;
-                                break;
-                            }
-                            // the file's last line, with no line break after it
-                            None => {
-                                e = b.len();
-                                break;
-                            }
-                        }
-                    }
+                    let e = directive_end(b, i);
                     let line = &text[i..e.clamp(i, b.len())];
                     let rest = line[1..].trim_start();
                     let mut set = |n: String, m: Option<Macro>| {
@@ -1922,12 +2091,12 @@ fn block_macros(text: &str) -> Option<String> {
         if text[line_start..i].trim().is_empty() && c == b'#' {
             directive = true;
         }
-        let skip = if directive {
+        let skip = if text[i..].starts_with("/*") {
+            Some(text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2))
+        } else if directive {
             None
         } else if text[i..].starts_with("//") {
             Some(text[i..].find('\n').map_or(b.len(), |e| i + e))
-        } else if text[i..].starts_with("/*") {
-            Some(text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2))
         } else if c == b'"' || c == b'\'' {
             Some(literal_end(b, i))
         } else {
@@ -2056,6 +2225,34 @@ fn initializer(text: &str) -> bool {
 }
 
 /// Whether the line break at `at` is escaped (`\` before it, a Windows `\r` between them allowed).
+/// Where the directive at `i` ends: its line break, past continuation lines and past a `/* */` comment that runs
+/// on to the next lines (`#define N 8 /* a note` then `that goes on */`), all of it the directive's.
+fn directive_end(b: &[u8], i: usize) -> usize {
+    let mut k = i;
+    while k < b.len() {
+        match b[k] {
+            b'\n' if !continues(b, k) => return k,
+            b'/' if b.get(k + 1) == Some(&b'*') => {
+                k = b[k + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(b.len(), |e| k + 2 + e + 2);
+                continue;
+            }
+            b'/' if b.get(k + 1) == Some(&b'/') => {
+                // a `//` comment ends with its line, a continuation's included
+                while k < b.len() && !(b[k] == b'\n' && !continues(b, k)) {
+                    k += 1;
+                }
+                return k;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    b.len()
+}
+
 fn continues(b: &[u8], at: usize) -> bool {
     let end = if at > 0 && b[at - 1] == b'\r' {
         at - 1

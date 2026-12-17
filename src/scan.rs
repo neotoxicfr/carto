@@ -634,12 +634,61 @@ pub fn is_test_path(path: &str) -> bool {
         }
 }
 
+/// TypeScript: `a < -0.5, "x"` in a call's arguments is taken for type arguments (a number type, a string type)
+/// and fails at the `)`. A comparison with a signed number, spaced as one, keeps its meaning to a reader of names
+/// with `~` for the sign. Outside strings and comments; `None` when there is none.
+fn signed_after_less(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < src.len() {
+        let c = src[i];
+        if src[i..].starts_with(b"//") {
+            i = src[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |e| i + e);
+            continue;
+        }
+        if src[i..].starts_with(b"/*") {
+            i = src[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(src.len(), |e| i + 4 + e);
+            continue;
+        }
+        if matches!(c, b'"' | b'\'' | b'`') {
+            let mut j = i + 1;
+            while j < src.len() && src[j] != c && (c == b'`' || src[j] != b'\n') {
+                j += if src[j] == b'\\' { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        }
+        if c == b'<' && i > 0 && src[i - 1] == b' ' && src.get(i + 1) == Some(&b' ') {
+            let j = (i + 1..src.len())
+                .find(|&k| src[k] != b' ')
+                .unwrap_or(src.len());
+            if matches!(src.get(j), Some(b'-' | b'+'))
+                && src.get(j + 1).is_some_and(u8::is_ascii_digit)
+            {
+                out.get_or_insert_with(|| src.to_vec())[j] = b'~';
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyhow::Result<Parsed> {
     // C and C++: preprocessor lines inside a list, which the grammar takes nowhere there
     let listed = matches!(lang, Lang::C | Lang::Cpp)
         .then(|| crate::macros::list_directives(src))
         .flatten();
     let src = listed.as_deref().unwrap_or(src);
+    let signed = matches!(lang, Lang::TypeScript | Lang::Tsx)
+        .then(|| signed_after_less(src))
+        .flatten();
+    let src = signed.as_deref().unwrap_or(src);
     parser.set_language(&lang.grammar())?;
     let tree = parser
         .parse(src, None)
@@ -1787,6 +1836,38 @@ mod tests {
             ["f", "g", "h", "k", "m"].iter().all(|x| n.contains(x)),
             "{n:?}"
         );
+    }
+
+    #[test]
+    fn fifth_pass() {
+        // a directive's comment that runs on to the next line, a note before a `\` in a macro's list, a lone
+        // macro call and a block macro, calls through member pointers, `decltype(x){}`, a lambda in a comma list,
+        // pieces that end with a name, a declaration's head or a function's head
+        let src = "extern \"C\" {\n#define N 8 /* a note\n   that goes on) */\n\
+                   #define KEYS \\\n  {1, 2}, /* a */ \\\n  {3, 4}, /* b, c */ \\\n  {5, 6}\n\
+                   DEFINE_HANDLE(Map)\nint f(void);\n\
+                   #include \"cut/sig.inc\"\n);\n\
+                   const bool hook = (on_start = [] { go(); }, true);\n\
+                   int g(S *s) {\n  SCOPE_EXIT {\n    done();\n  };\n  (this->*s->f)(1);\n  plan = decltype(plan){};\n  return Shader::\n#include \"cut/name.inc\"\n  ;\n}\n\
+                   }\n\
+                   #include \"cut/head.inc\"\n    lo = 1, hi = 2;\n    return true;\n}\n";
+        let (text, p) = read_c(Lang::Cpp, "", src);
+        assert_eq!(p.errors, 0, "{text}");
+        let n = names(&p);
+        assert!(["g", "head"].iter().all(|x| n.contains(x)), "{n:?}");
+        assert!(p.refs.iter().any(|r| r.name == "done"));
+        // the halves of an `#if`: the `#else` line's comment goes on over two lines
+        let src = "int f(void) {\n#ifdef _WIN32\n  win();\n#else   /* (as the loader said: a\n           file's name) */\n  other();\n#endif\n  return 0;\n}\n";
+        for half in crate::macros::variants(src.as_bytes()).unwrap() {
+            let text = String::from_utf8(half).unwrap();
+            assert_eq!(run(Lang::C, &text).errors, 0, "{text}");
+        }
+        // TypeScript: a comparison with a signed number in a call's arguments
+        let p = run(
+            Lang::TypeScript,
+            "ok(a < -0.5, \"left\");\nok(b > 2 || b < -4, \"far\");\n",
+        );
+        assert_eq!(p.errors, 0);
     }
 
     #[test]

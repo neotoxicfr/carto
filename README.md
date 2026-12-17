@@ -26,7 +26,7 @@ makes them noisy on a large multi-language repository.
 Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.3.0
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.4.0
 ```
 
 Then, at the root of a repository:
@@ -36,6 +36,8 @@ carto index --exclude third_party/     # reads the repository (afterwards, only 
 carto map --budget 60                  # text map for a prompt (60 KB at most)
 carto callers my_function              # who calls it
 carto impact src/parser.rs --depth 3   # what a change to this file can touch
+carto impact --since main              # what the changes since main can touch
+carto outline src/parser.rs            # one file: definitions, comments, callers, calls
 carto report > map.md                  # the repository on one page
 carto html                             # .carto/map.html, the visual map
 ```
@@ -46,14 +48,17 @@ carto html                             # .carto/map.html, the visual map
 |---|---|
 | `index` | Reads the repository (`.gitignore` honoured, `--exclude` on top); generated and minified files are listed, not read. |
 | `callers`, `callees` | Incoming or outgoing calls of a name, of `path:name` or of a file, with each link's confidence. |
-| `impact` | Everything that depends on the target, up to `--depth` levels. |
+| `impact` | Everything that depends on the target, up to `--depth` levels; `--since <git revision>` takes what changed since then (working tree included) as the target. |
+| `outline` | One file's definitions: line, first line of their comment, how many call them, what they call. |
 | `reach` | What is reached from entry points listed in a file (a per-frame function, a `main`...), or from the `entry` lines of `carto.conf`. |
 | `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included), then what only those leads call. Each lead has a score: 100 when nothing could call it unseen, less for a public API, a method or a misread file (`--min` to filter). Names built at run time (`"stage_$x"`, `x_##f`) and functions the language or a framework runs (constructors, decorators, cgo exports) are left out. Leads to check, never a list to delete. |
 | `why` | Why a definition is live (the chain of calls from an entry point) or listed as dead (and where else its name is written). |
 | `dupes` | Copies: identical functions, functions identical but for names and values, and families of near copies (about 80 % of their code in common, MinHash). |
-| `map` | Text map for an agent: files, definitions with their line and the first line of their comment; over budget, the most called first, then folders. `--scope` for one area. |
+| `map` | Text map for an agent: files, definitions with their line and the first line of their comment. Over budget, the most central definitions are kept (a PageRank of the call graph); `--focus <file, folder or name>` ranks around that area first, `--scope` keeps only one area. |
 | `report` | One Markdown page: languages, blocks, links between blocks, pivot functions, folder cycles, cross-language calls, how well the code was read. |
 | `html` | One self-contained page (no outside resource): blocks as circles, their links, a click for details. |
+
+Every query command takes `--json` for scripts and agents.
 
 ## carto.conf
 

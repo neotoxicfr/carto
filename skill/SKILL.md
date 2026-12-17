@@ -14,19 +14,23 @@ read again. Every command takes `-C <root>` (default: the current folder).
 - **Unknown or large repository**: `carto index`, then `carto map` (or `carto report`) before opening files.
   The map replaces blind reading; then read only the files it points to.
 - **Before changing a function**: `carto callers <name>` and `carto impact <name or file>`, to know what to
-  re-read and what to test.
+  re-read and what to test; `carto outline <file>` before reading a file.
+- **Reviewing a branch or a diff**: `carto impact --since main` lists the changed definitions and what they touch.
 - **Agents**: paste the output of `carto map --budget N` VERBATIM at the top of every agent prompt (same prefix
-  for all, so it is cached); `--scope <folder>` for one map per mission.
+  for all, so it is cached); `--focus <folder>` to rank the map around a mission's area (the rest stays, cut), `--scope <folder>` to keep only
+  that area. Every query command takes `--json`.
 - **Clean-up**: `carto dead` and `carto dupes` give leads, never a list to delete.
 
 ## Commands
 
 ```sh
 carto index [--exclude third_party/ ...]   # run again after changes (incremental)
-carto map [--budget 60] [--scope src/x/] [--tests]   # text map, budget in KB (60 KB ≈ 15 to 20k tokens)
+carto map [--budget 60] [--focus src/x/] [--scope src/x/] [--tests]   # text map, budget in KB (60 KB ≈ 15-20k tokens)
+carto outline <file>                       # one file: definitions, comments, callers, calls
 carto callers <target> [--loose]           # target: name, path:name, or a file
 carto callees <target> [--loose]
 carto impact <target> [--depth 3] [--loose]
+carto impact --since <git-rev>             # what changed since main / HEAD~3 (working tree included), and what it touches
 carto reach [entry-points-file] [--depth 12] [--list] [--loose]   # no file: carto.conf's entries
 carto dead [--min 70]                      # dead-code leads, surest first (score 0-100)
 carto why <target> [--loose]               # why it is live (chain from an entry point) or dead

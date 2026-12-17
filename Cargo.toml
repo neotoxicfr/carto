@@ -1,6 +1,6 @@
 [package]
 name = "carto"
-version = "0.7.2"
+version = "0.7.3"
 edition = "2024"
 rust-version = "1.100"
 description = "Offline code map for any repository: symbols, call graph, impact, dead-code leads, agent-sized maps"

@@ -79,6 +79,8 @@ const CALLBACK_C: &str = r#"
 (return_statement (identifier) @name) @reference.callback
 (cast_expression value: (identifier) @name) @reference.callback
 (initializer_list (pointer_expression argument: (identifier) @name)) @reference.callback
+(conditional_expression consequence: (identifier) @name) @reference.callback
+(conditional_expression alternative: (identifier) @name) @reference.callback
 "#;
 
 const CALLBACK_RUST: &str = r#"

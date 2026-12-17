@@ -71,7 +71,13 @@ const ATTRIBUTE_WORDS: &[&str] = &[
     "__thiscall",
     "__forceinline",
     "__inline",
+    "__inline__",
     "inline",
+    "restrict",
+    "__restrict",
+    "__restrict__",
+    "_Atomic",
+    "volatile",
     "static",
     "extern",
 ];
@@ -123,10 +129,12 @@ impl Blank {
         let mut names: HashMap<Vec<u8>, bool> = attr
             .into_iter()
             // a name also defined otherwise somewhere (`#define LOG(x) …`, `#define SIZE 4`) is a real macro
-            .filter(|n| !other.contains(n) && is_macro_name(n))
+            .filter(|n| !other.contains(n) && made_up(n))
             .map(|n| (n.into_bytes(), false))
             .collect();
         names.extend(conf.iter().map(|n| (n.clone().into_bytes(), true)));
+        // `va_arg(ap, char *)`: a type as an argument, which the grammar does not take
+        names.insert(b"va_arg".to_vec(), false);
         // compiler attributes the grammar takes in some places only (`int x __attribute__((unused));`)
         names.extend(
             GNU.iter()
@@ -206,8 +214,12 @@ impl Blank {
             if &src[start..i] == b"Q_SIGNALS" {
                 out[start..start + 6].copy_from_slice(b"public");
             }
-            // `Q_ARG(bool, done)`: a type, then a value; the value stays, in parentheses
-            if matches!(&src[start..i], b"Q_ARG" | b"Q_RETURN_ARG") && src.get(i) == Some(&b'(') {
+            // `Q_ARG(bool, done)`: a type, then a value; the value stays, in parentheses; `va_arg(ap, int)`: the
+            // other way round
+            let va = &src[start..i] == b"va_arg";
+            if (va || matches!(&src[start..i], b"Q_ARG" | b"Q_RETURN_ARG"))
+                && src.get(i) == Some(&b'(')
+            {
                 let mut depth = 0;
                 let mut j = i + 1;
                 while j < src.len() && !(depth == 0 && matches!(src[j], b',' | b')')) {
@@ -218,7 +230,22 @@ impl Blank {
                     }
                     j += 1;
                 }
-                if src.get(j) == Some(&b',') {
+                if va && src.get(j) == Some(&b',') {
+                    let mut k = j;
+                    let mut depth = 0;
+                    while k < src.len() && !(depth == 0 && src[k] == b')') {
+                        match src[k] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    out[j..k]
+                        .iter_mut()
+                        .filter(|c| **c != b'\n')
+                        .for_each(|c| *c = b' ');
+                } else if src.get(j) == Some(&b',') {
                     out[i + 1..=j]
                         .iter_mut()
                         .filter(|c| **c != b'\n')
@@ -255,12 +282,199 @@ impl Blank {
                 }
             }
         }
-        changed.then_some(out)
+        match grammar_gaps(&out) {
+            Some(g) => Some(g),
+            None => changed.then_some(out),
+        }
     }
 }
 
+/// C++ the grammar refuses, written as it reads: `void f(int) = delete;` loses its `= delete`, a default value
+/// `opts = {}` in a parameter list becomes `opts = 0`, an assignment in a parenthesized list (`(x = f(), err)`)
+/// becomes one more item, `(x , f(), err)`; Qt's `signals:` reads as `public:`, `public slots:` as `public:`.
+/// Lines kept. `None` when there is none.
+fn grammar_gaps(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = src.to_vec();
+    let mut changed = false;
+    let mut open: Vec<(u8, usize)> = Vec::new(); // the brackets around, and where they open
+    let mut i = 0;
+    let mut line_start = true;
+    let mut directive = false;
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        out[from..to]
+            .iter_mut()
+            .filter(|c| **c != b'\n')
+            .for_each(|c| *c = b' ');
+    };
+    while i < src.len() {
+        let c = src[i];
+        if c == b'\n' {
+            directive = directive && continues(src, i);
+            line_start = true;
+            i += 1;
+            continue;
+        }
+        if line_start && !c.is_ascii_whitespace() {
+            line_start = false;
+            directive = c == b'#';
+        }
+        if directive {
+            i += 1;
+            continue;
+        }
+        if src[i..].starts_with(b"//") {
+            i = src[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |e| i + e);
+            continue;
+        }
+        if src[i..].starts_with(b"/*") {
+            i = src[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(src.len(), |e| i + 2 + e + 2);
+            continue;
+        }
+        if (c == b's') && (i == 0 || !is_word(src[i - 1])) {
+            let e = (i..src.len())
+                .find(|&k| !is_word(src[k]))
+                .unwrap_or(src.len());
+            let colon = src[e..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':')
+                && !src[e..].trim_ascii_start().starts_with(b"::");
+            let before = src[..i].trim_ascii_end();
+            let access = [&b"public"[..], b"protected", b"private"]
+                .iter()
+                .any(|a| before.ends_with(a));
+            match &src[i..e] {
+                b"signals" if colon && matches!(before.last(), Some(b'{' | b';' | b'}' | b':')) => {
+                    out[i..e].copy_from_slice(b"public ");
+                    changed = true;
+                }
+                b"slots" if colon && access => {
+                    out[i..e].fill(b' ');
+                    changed = true;
+                }
+                _ => {}
+            }
+            i = e;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => {
+                i = literal_end(src, i);
+                // `"%" PRIu64 "\n"`: a macro that stands for a string, after one; the C++ grammar takes none
+                let w = i + src[i..].len() - src[i..].trim_ascii_start().len();
+                let e = (w..src.len())
+                    .find(|&k| !is_word(src[k]))
+                    .unwrap_or(src.len());
+                let name = String::from_utf8_lossy(&src[w..e]);
+                let next = src[e..].trim_ascii_start().first();
+                if c == b'"'
+                    && w > i
+                    && (is_macro_name(&name) || name.starts_with("PRI") || name.starts_with("SCN"))
+                    && matches!(next, Some(b'"' | b')' | b',' | b';' | b']' | b'}' | b':'))
+                {
+                    out[w..e].fill(b' ');
+                    changed = true;
+                    i = e;
+                }
+                continue;
+            }
+            b'(' | b'[' | b'{' => open.push((c, i)),
+            b')' | b']' | b'}' => {
+                open.pop();
+            }
+            b'=' if !matches!(src.get(i + 1), Some(b'='))
+                && (i == 0 || !b"=<>!+-*/%&|^".contains(&src[i - 1])) =>
+            {
+                let mut j = i + 1;
+                while j < src.len() && src[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if src[j..].starts_with(b"delete") && !src.get(j + 6).is_some_and(|&b| is_word(b)) {
+                    let mut k = j + 6;
+                    while k < src.len() && src[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if src.get(k) == Some(&b';') {
+                        blank(&mut out, i, j + 6);
+                        changed = true;
+                    }
+                } else if let Some(&(b'(', at)) = open.last()
+                    && src.get(j) != Some(&b'{')
+                    && list(src, at, i)
+                {
+                    out[i] = b',';
+                    changed = true;
+                } else if src.get(j) == Some(&b'{') && open.last().map(|o| o.0) == Some(b'(') {
+                    let mut depth = 0;
+                    let mut k = j;
+                    while k < src.len() {
+                        match src[k] {
+                            b'"' | b'\'' => {
+                                k = literal_end(src, k);
+                                continue;
+                            }
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    blank(&mut out, j, k);
+                    out[j] = b'0';
+                    changed = true;
+                    i = k;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// Whether the `(` at `at` opens an expression (after `(`, `=`, `,` or `return`) whose items, from `from` on, are
+/// split by a comma before its `)`.
+fn list(src: &[u8], at: usize, from: usize) -> bool {
+    let before = src[..at].trim_ascii_end();
+    if !(matches!(before.last(), Some(b'(' | b'=' | b',')) || before.ends_with(b"return")) {
+        return false;
+    }
+    let mut depth = 0;
+    let mut k = from;
+    while k < src.len() {
+        match src[k] {
+            b'"' | b'\'' => {
+                k = literal_end(src, k);
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' if depth == 0 => return false,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => return true,
+            b';' => return false,
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Compiler attributes, blanked with their `(( ... ))`.
-const GNU: &[&str] = &["__attribute__", "__attribute", "__declspec"];
+const GNU: &[&str] = &[
+    "__attribute__",
+    "__attribute",
+    "__declspec",
+    // `_Pragma("unroll")` inside a function
+    "_Pragma",
+    "__pragma",
+];
 /// `typeof` and its spellings (C23, GNU): blanked with its `( ... )`, `void*` in its place.
 const TYPEOF: &[&str] = &["__typeof__", "__typeof", "typeof"];
 
@@ -385,7 +599,7 @@ pub fn settle_language(src: &[u8], cpp: bool) -> Option<Vec<u8>> {
 
 /// Two readings of a file whose `#if`/`#else` halves do not parse together: every first branch kept, then every
 /// last one, the others blanked (lines kept); conditional directives blanked too, `#if 0` bodies always. `None`
-/// when no conditional has a second branch.
+/// when there is no conditional.
 pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
     // each line: its byte range, and (directive?, the stack of (group, branch) it sits in)
     type Line = (usize, usize, bool, Vec<(usize, usize)>);
@@ -427,13 +641,17 @@ pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
                     stack.pop();
                     directive = true;
                 }
+                // `#error "..."` inside a list of values: it says nothing to a reader
+                "error" | "warning" => directive = true,
                 _ => {}
             }
         }
         continued = directive && t.trim_end().ends_with('\\');
         lines.push((start, end, directive, stack.clone()));
     }
-    if !branches.iter().any(|&n| n > 1) {
+    // with no `#else` either, the halves are one: the file without its `#if` lines (`{ "dict", #endif ... }`, a
+    // list the grammar takes no directive in)
+    if branches.is_empty() {
         return None;
     }
     let make = |last: bool| -> Vec<u8> {
@@ -478,30 +696,43 @@ struct Macro {
     params: Vec<String>,
     variadic: bool,
     body: String,
+    /// No parentheses: the name alone is replaced.
+    object: bool,
 }
 
 impl Expander {
     pub fn new<'a>(defines: impl Iterator<Item = &'a [u8]>, conf: &[String]) -> Expander {
-        let mut all: HashMap<String, Vec<(Vec<String>, bool, String)>> = HashMap::new();
+        type Def = (Vec<String>, bool, String, bool);
+        let mut all: HashMap<String, Vec<Def>> = HashMap::new();
         for src in defines {
-            for (name, params, variadic, body) in function_defines(src) {
+            for (name, params, variadic, body, object) in function_defines(src) {
                 let defs = all.entry(name).or_default();
-                let def = (params, variadic, body);
+                let def = (params, variadic, body, object);
                 if !defs.contains(&def) {
                     defs.push(def);
                 }
             }
         }
         // defined twice, otherwise: which one applies is the preprocessor's to tell; unless every definition is
-        // empty or a compiler attribute (`GUARDED_BY(x)` for clang, empty elsewhere): then it is nothing
-        let seen: HashMap<String, Option<(Vec<String>, bool, String)>> = all
+        // empty or a compiler attribute (`GUARDED_BY(x)` for clang, empty elsewhere): then it is nothing; or only
+        // one keeps its arguments (`#define VERBOSE(x) x`, else `#define VERBOSE(x)`): that one, the code it holds
+        // is the project's
+        let seen: HashMap<String, Option<Def>> = all
             .into_iter()
             .map(|(name, mut defs)| {
+                let keeps = |(params, _, body, _): &Def| {
+                    params
+                        .iter()
+                        .any(|p| body.split(|c: char| !is_word(c as u8)).any(|w| w == p))
+                };
                 let def = match defs.len() {
                     1 => defs.pop(),
-                    _ if defs.iter().all(|(_, _, b)| decoration(b)) => {
-                        let (params, variadic, _) = defs.swap_remove(0);
-                        Some((params, variadic, String::new()))
+                    _ if defs.iter().all(|(_, _, b, _)| decoration(b)) => {
+                        let (params, variadic, _, object) = defs.swap_remove(0);
+                        Some((params, variadic, String::new(), object))
+                    }
+                    _ if defs.iter().filter(|d| keeps(d)).count() == 1 => {
+                        defs.into_iter().find(|d| keeps(d))
                     }
                     _ => None,
                 };
@@ -515,13 +746,14 @@ impl Expander {
             // files may define the function itself
             .filter(|(n, _)| !n.bytes().any(|b| b.is_ascii_lowercase()))
             .filter_map(|(n, d)| {
-                let (params, variadic, body) = d?;
+                let (params, variadic, body, object) = d?;
                 (body.len() <= 4000).then_some((
                     n,
                     Macro {
                         params,
                         variadic,
                         body,
+                        object,
                     },
                 ))
             })
@@ -530,7 +762,8 @@ impl Expander {
             .iter()
             .map(|(n, m)| {
                 format!(
-                    "{n}({}{})={}",
+                    "{n}{}({}{})={}",
+                    if m.object { "#" } else { "" },
                     m.params.join(","),
                     if m.variadic { "..." } else { "" },
                     m.body
@@ -549,6 +782,10 @@ impl Expander {
         // the file's own macros as the preprocessor sees them: from their `#define` on, until an `#undef`;
         // `None`: not a macro with parameters here, whatever other files say
         let mut local: HashMap<String, Option<Macro>> = HashMap::new();
+        // per open `#if`: what its current branch defined, and what the name was before; the next branch (`#else`)
+        // does not see it
+        type Undo = Vec<(String, Option<Option<Macro>>)>;
+        let mut undo: Vec<Undo> = Vec::new();
         let text = String::from_utf8_lossy(src);
         let mut out = String::with_capacity(text.len());
         let mut changed = false;
@@ -588,29 +825,57 @@ impl Expander {
                     }
                     let line = &text[i..e.clamp(i, b.len())];
                     let rest = line[1..].trim_start();
-                    if let Some(r) = rest.strip_prefix("undef") {
-                        local.insert(r.trim().to_owned(), None);
-                    } else if let Some(r) = rest.strip_prefix("define") {
-                        match function_defines(line.as_bytes()).into_iter().next() {
-                            Some((n, params, variadic, body)) => {
-                                local.insert(
+                    let mut set = |n: String, m: Option<Macro>| {
+                        let before = local.insert(n.clone(), m);
+                        if let Some(u) = undo.last_mut() {
+                            u.push((n, before));
+                        }
+                    };
+                    match rest.split(|c: char| !c.is_ascii_alphanumeric()).next() {
+                        Some("if" | "ifdef" | "ifndef") => undo.push(Vec::new()),
+                        Some("else" | "elif" | "elifdef" | "elifndef") => {
+                            for (n, before) in undo
+                                .last_mut()
+                                .map(std::mem::take)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .rev()
+                            {
+                                match before {
+                                    Some(m) => local.insert(n, m),
+                                    None => local.remove(&n),
+                                };
+                            }
+                        }
+                        Some("endif") => {
+                            let done = undo.pop().unwrap_or_default();
+                            if let Some(u) = undo.last_mut() {
+                                u.extend(done);
+                            }
+                        }
+                        Some("undef") => set(rest[5..].trim().to_owned(), None),
+                        Some("define") => {
+                            match function_defines(line.as_bytes()).into_iter().next() {
+                                Some((n, params, variadic, body, object)) => set(
                                     n,
                                     Some(Macro {
                                         params,
                                         variadic,
                                         body,
+                                        object,
                                     }),
-                                );
-                            }
-                            None => {
-                                let n: String = r
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                                    .collect();
-                                local.insert(n, None);
+                                ),
+                                None => set(
+                                    rest[6..]
+                                        .trim_start()
+                                        .chars()
+                                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                        .collect(),
+                                    None,
+                                ),
                             }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -694,6 +959,9 @@ impl Expander {
         if depth > 4 || active.iter().any(|a| a == name) {
             return None;
         }
+        if m.object {
+            return Some((m.body.clone(), start + name.len()));
+        }
         let b = text.as_bytes();
         let mut j = start + name.len();
         while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
@@ -751,12 +1019,40 @@ impl Expander {
                 .position(|p| p == w)
                 .map(|i| args[i].clone())
         };
-        // substitute: `#p` makes a string, `a ## b` pastes
+        // substitute: `#p` makes a string, `a ## b` pastes, `__VA_OPT__(x)` is `x` when there are extra arguments
         let body = m.body.as_bytes();
         let mut s = String::new();
         let mut p = 0;
+        let mut drop = Vec::new(); // the `)` of a `__VA_OPT__(` kept
         while p < body.len() {
             let c = body[p];
+            if drop.contains(&p) {
+                p += 1;
+                continue;
+            }
+            if m.body[p..].starts_with("__VA_OPT__") && m.variadic {
+                let open = p + 10 + m.body[p + 10..].len() - m.body[p + 10..].trim_start().len();
+                let mut depth = 0;
+                let close = (open..body.len()).find(|&x| {
+                    match body[x] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                if body.get(open) == Some(&b'(')
+                    && let Some(close) = close
+                {
+                    if rest.trim().is_empty() {
+                        p = close + 1;
+                    } else {
+                        drop.push(close);
+                        p = open + 1;
+                    }
+                    continue;
+                }
+            }
             if c == b'"' || c == b'\'' {
                 let e = literal_end(body, p);
                 s.push_str(&m.body[p..e]);
@@ -949,7 +1245,8 @@ fn block_macros(text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
-/// Whether the `}` that ends `text` closes an initializer (`= {a, b}`, `f(x, {...})`), not a block.
+/// Whether the `}` that ends `text` closes an initializer (`= {a, b}`, `f(x, {...})`, `Guard name{m}`), not a
+/// block.
 fn initializer(text: &str) -> bool {
     let b = text.as_bytes();
     let mut depth = 0usize;
@@ -960,7 +1257,22 @@ fn initializer(text: &str) -> bool {
                 depth -= 1;
                 if depth == 0 {
                     let before = text[..i].trim_end();
-                    return before.ends_with(['=', ',', '(', '[']) || before.ends_with("return");
+                    let word = &before[before
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .map_or(0, |w| w + 1)..];
+                    // after a name: brace initialization, unless the name is a keyword that opens a block
+                    let named = word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && ![
+                            "else", "do", "try", "const", "noexcept", "override", "final",
+                            "mutable",
+                        ]
+                        .contains(&word)
+                        && !before[..before.len() - word.len()]
+                            .trim_end()
+                            .ends_with("namespace");
+                    return before.ends_with(['=', ',', '(', '['])
+                        || before.ends_with("return")
+                        || named;
                 }
             }
             _ => {}
@@ -1030,9 +1342,18 @@ fn is_word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
-/// Where the string or character literal opening at `i` ends.
+/// Where the string or character literal opening at `i` ends; a digit separator (`10'000`) is no literal.
 fn literal_end(b: &[u8], i: usize) -> usize {
     let q = b[i];
+    if q == b'\'' {
+        let mut k = i;
+        while k > 0 && (is_word(b[k - 1]) || b[k - 1] == b'\'') {
+            k -= 1;
+        }
+        if k < i && b[k].is_ascii_digit() {
+            return i + 1;
+        }
+    }
     let mut j = i + 1;
     while j < b.len() && b[j] != q && b[j] != b'\n' {
         j += if b[j] == b'\\' { 2 } else { 1 };
@@ -1040,8 +1361,9 @@ fn literal_end(b: &[u8], i: usize) -> usize {
     (j + 1).min(b.len())
 }
 
-/// Each `#define NAME(params) body` of a file, continuation lines joined: (name, params, variadic, body).
-fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
+/// Each `#define NAME(params) body` of a file, continuation lines joined: (name, params, variadic, body, object);
+/// `object`: a `#define NAME body` with no parameters whose body opens or closes a block (`{` without its `}`).
+fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String, bool)> {
     let text = String::from_utf8_lossy(src);
     let mut out = Vec::new();
     let mut lines = text.lines();
@@ -1069,16 +1391,16 @@ fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .unwrap_or(full.len());
         let (name, rest) = full.split_at(end);
-        let Some(rest) = rest.strip_prefix('(') else {
-            continue;
+        // `#define BEGIN (void)arg; {`: no parameters, a body that opens or closes a block
+        let object = !rest.starts_with('(');
+        let (list, rest) = match rest.strip_prefix('(') {
+            Some(r) => match r.find(')') {
+                Some(close) => (&r[..close], &r[close + 1..]),
+                None => continue,
+            },
+            None => ("", rest),
         };
-        let Some(close) = rest.find(')') else {
-            continue;
-        };
-        let mut params: Vec<String> = rest[..close]
-            .split(',')
-            .map(|p| p.trim().to_owned())
-            .collect();
+        let mut params: Vec<String> = list.split(',').map(|p| p.trim().to_owned()).collect();
         if params.len() == 1 && params[0].is_empty() {
             params.clear();
         }
@@ -1087,7 +1409,7 @@ fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
             params.pop();
         }
         // a body cut of its comments, on one line
-        let mut body = rest[close + 1..].to_owned();
+        let mut body = rest.to_owned();
         while let Some(a) = body.find("/*") {
             match body[a..].find("*/") {
                 Some(e) => body.replace_range(a..a + e + 2, " "),
@@ -1097,7 +1419,10 @@ fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
         if let Some(a) = body.find("//") {
             body.truncate(a);
         }
-        if name.is_empty() || params.iter().any(|p| p.is_empty() || p.contains(' ')) {
+        if name.is_empty()
+            || params.iter().any(|p| p.is_empty() || p.contains(' '))
+            || (object && body.matches('{').count() == body.matches('}').count())
+        {
             continue;
         }
         out.push((
@@ -1105,9 +1430,17 @@ fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
             params,
             variadic,
             body.split_whitespace().collect::<Vec<_>>().join(" "),
+            object,
         ));
     }
     out
+}
+
+/// A name a project made up, to blank when it stands for nothing: in capitals (`EXPORT`), or with a capital or an
+/// underscore in it (`redisAtomic`, `__stored_key`); a plain word (`inline`, `const`) is the language's.
+fn made_up(n: &str) -> bool {
+    is_macro_name(n)
+        || (n.len() >= 3 && (n.contains('_') || n.bytes().any(|b| b.is_ascii_uppercase())))
 }
 
 /// An all-capitals name of three characters or more: the macro convention, so that `inline` or `assert` stay.
@@ -1345,7 +1678,7 @@ void f(void) {
         assert_eq!(s(&a), "\n\nintf(void){\n\n\n\nreturn0;\n}\n\n\n\n\n");
         assert_eq!(s(&b), "\n\n\n\nintf(intx){\n\nreturn0;\n}\n\n\n\n\n");
         assert_eq!(a.len(), src.len());
-        assert!(variants(b"#ifndef A\nint x;\n#endif\n").is_none());
+        assert!(variants(b"int x;\n").is_none());
     }
 
     #[test]

@@ -439,11 +439,154 @@ pub fn skip_reason(src: &[u8]) -> Option<&'static str> {
     {
         return Some("generated");
     }
+    // a Qt translation (`.ts`) or any XML that took a code extension
+    let first = head.trim_start_matches('\u{feff}').trim_start();
+    if ["<?xml", "<!doctype", "<ts ", "<ts>"]
+        .iter()
+        .any(|x| first.starts_with(x))
+    {
+        return Some("not code");
+    }
+    // a JavaScript bundle a tool assembled: someone else's code, not minified
+    if first.starts_with("(function(){function r(e,n,t){")
+        || ["webpackbootstrap", "parcelrequire"]
+            .iter()
+            .any(|m| head.contains(m))
+    {
+        return Some("bundled");
+    }
     let lines = src.iter().filter(|&&b| b == b'\n').count() + 1;
     if src.len() > 2000 && src.len() / lines > 300 {
         return Some("minified");
     }
     None
+}
+
+/// Flow types written as TypeScript reads them, byte for byte (names stay where they are): the variance of
+/// `+name: T`, `-name: T` and `+[key: K]: T` goes, `opaque type` is a `type`, `{| ... |}` an object, `?T` (may
+/// be null) a `T`; spreads lose their `...` (`{...A, b: T}`, `{a: T, ...}`: Flow's open objects), which leaves
+/// JavaScript as it was to a reader of names.
+/// Outside strings and comments. `None` when there is none.
+pub fn flow_as_ts(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = src.to_vec();
+    let mut changed = false;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    // the last byte before `i` that is not a space
+    let prev = |i: usize| src[..i].iter().rposition(|b| !b.is_ascii_whitespace());
+    let mut i = 0;
+    while i < src.len() {
+        let c = src[i];
+        if src[i..].starts_with(b"//") {
+            i = src[i..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(src.len(), |e| i + e);
+            continue;
+        }
+        if src[i..].starts_with(b"/*") {
+            i = src[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(src.len(), |e| i + 4 + e);
+            continue;
+        }
+        if matches!(c, b'"' | b'\'' | b'`') {
+            let mut j = i + 1;
+            while j < src.len() && src[j] != c && (c == b'`' || src[j] != b'\n') {
+                j += if src[j] == b'\\' { 2 } else { 1 };
+            }
+            i = j + 1;
+            continue;
+        }
+        let at_item = || {
+            prev(i).is_none_or(|p| matches!(src[p], b'{' | b',' | b';' | b'\n'))
+                || src[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b != b'\n')
+                    .all(|b| b.is_ascii_whitespace())
+        };
+        match c {
+            // `+name:`, `-name?:`, `+name /* note */:`, `+[key: K]: T`
+            b'+' | b'-' if at_item() || prev(i).is_some_and(|p| src[p] == b'<') => {
+                let e = (i + 1..src.len())
+                    .find(|&k| !word(src[k]))
+                    .unwrap_or(src.len());
+                let mut rest = src[e..]
+                    .strip_prefix(b"?")
+                    .unwrap_or(&src[e..])
+                    .trim_ascii_start();
+                while let Some(r) = rest.strip_prefix(b"/*") {
+                    let end = r
+                        .windows(2)
+                        .position(|w| w == b"*/")
+                        .map_or(r.len(), |x| x + 2);
+                    rest = r[end..].trim_ascii_start();
+                }
+                // and in type parameters: `<+T>`, `<-I, +O: Bound = D>`
+                let param = prev(i).is_some_and(|p| matches!(src[p], b'<' | b','))
+                    && e > i + 1
+                    && matches!(src.get(e), Some(b'>' | b',' | b':' | b'=' | b' '));
+                if (e > i + 1 && rest.starts_with(b":")) || src.get(i + 1) == Some(&b'[') || param {
+                    out[i] = b' ';
+                    changed = true;
+                }
+            }
+            // `...` alone, or before a name the item ends with (`...A,`); `{...a.b}` stays
+            b'.' if src[i..].starts_with(b"...") => {
+                let e = (i + 3..src.len())
+                    .find(|&k| !word(src[k]))
+                    .unwrap_or(src.len());
+                let next = src[e..].trim_ascii_start().first().copied();
+                if matches!(next, Some(b'}' | b',' | b'|' | b'\n') | None)
+                    || src[e..].first() == Some(&b'\n')
+                {
+                    out[i..i + 3].fill(b' ');
+                    changed = true;
+                }
+                i += 3;
+                continue;
+            }
+            b'{' if src.get(i + 1) == Some(&b'|') => {
+                out[i + 1] = b' ';
+                changed = true;
+            }
+            b'|' if src.get(i + 1) == Some(&b'}') => {
+                out[i] = b' ';
+                changed = true;
+            }
+            b'?' if prev(i).is_some_and(|p| matches!(src[p], b':' | b'<' | b'|' | b','))
+                && src
+                    .get(i + 1)
+                    .is_some_and(|&b| word(b) || matches!(b, b'(' | b'{' | b'[')) =>
+            {
+                out[i] = b' ';
+                changed = true;
+            }
+            b'o' if src[i..].starts_with(b"opaque")
+                && (i == 0 || !word(src[i - 1]))
+                && src[i + 6..].trim_ascii_start().starts_with(b"type ") =>
+            {
+                out[i..i + 6].fill(b' ');
+                changed = true;
+                // `opaque type T: Super = ...`: the supertype goes
+                let name = i + 6 + (src[i + 6..].len() - src[i + 6..].trim_ascii_start().len()) + 5;
+                let name = name + (src[name..].len() - src[name..].trim_ascii_start().len());
+                let e = (name..src.len())
+                    .find(|&k| !word(src[k]))
+                    .unwrap_or(src.len());
+                if src.get(e) == Some(&b':')
+                    && let Some(eq) = src[e..].iter().position(|&b| b == b'=' || b == b'\n')
+                    && src[e + eq] == b'='
+                {
+                    out[e..e + eq].fill(b' ');
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    changed.then_some(out)
 }
 
 /// A test file by its path: a `test`/`tests`/`__tests__`/`spec` folder, or a test file name.
@@ -454,7 +597,7 @@ pub fn is_test_path(path: &str) -> bool {
     let stem = file.split('.').next().unwrap_or_default();
     parts
         .iter()
-        .any(|p| matches!(*p, "test" | "tests" | "__tests__" | "spec" | "testdata"))
+        .any(|p| matches!(*p, "test" | "tests" | "__tests__" | "spec" | "testdata" | "fixtures" | "__fixtures__"))
         || matches!(stem, "test" | "tests")
         || file.ends_with("_test.go")
         || file.starts_with("test_")
@@ -995,6 +1138,35 @@ fn exported(src: &[u8], node: Node) -> bool {
         .is_some_and(|n| src[n.start_byte()].is_ascii_uppercase())
 }
 
+/// A module-level Python function the module itself looks up among its names: it reads `globals()` or `vars()`
+/// and checks `.startswith('bench_')` with a prefix of the function's name.
+fn found_by_prefix(src: &[u8], node: Node) -> bool {
+    let top = std::iter::successors(node.parent(), |p| p.parent())
+        .find(|p| p.kind() != "decorated_definition")
+        .is_some_and(|p| p.kind() == "module");
+    let Some(name) = node.child_by_field_name("name") else {
+        return false;
+    };
+    let name = &src[name.byte_range()];
+    let has = |w: &[u8]| src.windows(w.len()).any(|x| x == w);
+    top && (has(b"globals()") || has(b"vars()"))
+        && src
+            .windows(11)
+            .enumerate()
+            .filter(|(_, w)| *w == b"startswith(")
+            .any(|(i, _)| {
+                let rest = &src[i + 11..];
+                let Some(&q) = rest.first().filter(|q| matches!(q, b'\'' | b'"')) else {
+                    return false;
+                };
+                let lit = rest[1..]
+                    .split(|&b| b == q || b == b'\n')
+                    .next()
+                    .unwrap_or(b"");
+                !lit.is_empty() && name.starts_with(lit)
+            })
+}
+
 /// A file mage builds (`//go:build mage`): its exported functions are targets run by name.
 fn magefile(src: &[u8]) -> bool {
     String::from_utf8_lossy(&src[..src.len().min(2000)])
@@ -1035,20 +1207,24 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
                 || go_hidden_type_method(src, node)
                 || (node.kind() == "function_declaration" && exported(src, node) && magefile(src))
         }
-        // a decorator registers the function with a framework (`@app.route`, `@pytest.fixture`, `@click.command`)
-        Lang::Python => node
-            .parent()
-            .filter(|p| p.kind() == "decorated_definition")
-            .is_some_and(|p| {
-                let mut c = p.walk();
-                p.children(&mut c)
-                    .filter(|d| d.kind() == "decorator")
-                    .any(|d| {
-                        let t = String::from_utf8_lossy(&src[d.byte_range()]);
-                        !matches!(t.trim(), "@staticmethod" | "@classmethod" | "@property")
-                            && !t.contains(".setter")
+        // a decorator registers the function with a framework (`@app.route`, `@pytest.fixture`, `@click.command`);
+        // or the module finds it by its name (`for n in globals(): if n.startswith('bench_')`)
+        Lang::Python => {
+            found_by_prefix(src, node)
+                || node
+                    .parent()
+                    .filter(|p| p.kind() == "decorated_definition")
+                    .is_some_and(|p| {
+                        let mut c = p.walk();
+                        p.children(&mut c)
+                            .filter(|d| d.kind() == "decorator")
+                            .any(|d| {
+                                let t = String::from_utf8_lossy(&src[d.byte_range()]);
+                                !matches!(t.trim(), "@staticmethod" | "@classmethod" | "@property")
+                                    && !t.contains(".setter")
+                            })
                     })
-            }),
+        }
         // an annotation other than a note (`@Bean`, `@Test`, `@GetMapping`): a framework calls it
         // and a getter or setter of a class a framework binds (`@ConfigurationProperties`, `@Entity`)
         Lang::Java => {
@@ -1540,6 +1716,152 @@ mod tests {
         assert_eq!(p.errors, 0);
         let names: Vec<&str> = p.syms.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"on_ok_clicked"), "{names:?}");
+    }
+
+    /// `src` as carto reads a C or C++ file: the macros of `defines` blanked, then expanded.
+    fn read_c(lang: Lang, defines: &str, src: &str) -> (String, Parsed) {
+        let blank = crate::macros::Blank::new([defines.as_bytes()].into_iter(), &[]);
+        let expand = crate::macros::Expander::new([defines.as_bytes()].into_iter(), &[]);
+        let b = blank
+            .apply(src.as_bytes())
+            .unwrap_or(src.as_bytes().to_vec());
+        let e = expand
+            .apply(&b)
+            .map(|e| blank.apply(&e).unwrap_or(e))
+            .unwrap_or(b);
+        let text = String::from_utf8(e).unwrap();
+        let p = run(lang, &text);
+        (text, p)
+    }
+
+    #[test]
+    fn cpp_the_grammar_refuses() {
+        let defines = "#define redisAtomic _Atomic\n#define redisAtomic\n#define API_INLINE __inline__\n#define API_INLINE\n#define API_RESTRICT __restrict__\n#define SEP_UTF8 \"-\"\n";
+        let src = "static API_INLINE void f(int * API_RESTRICT p, Opts o = {}, Opts q = {1, 2}) = delete;\n\
+                   static redisAtomic int n;\n\
+                   void g(Opts o = {}) {\n  show(\"a\" SEP_UTF8 \"b\" PRIu64);\n  check((x = k(1), err));\n  int big = 10'000;\n  _Pragma(\"unroll\") for (;;) {}\n}\n\
+                   class W : public QObject {\nsignals:\n  void changed();\npublic slots:\n  void run() { go(); }\n};\n";
+        let (text, p) = read_c(Lang::Cpp, defines, src);
+        assert_eq!(p.errors, 0, "{text}");
+        let calls: Vec<&str> = p.refs.iter().map(|r| r.name.as_str()).collect();
+        assert!(
+            calls.contains(&"k") && calls.contains(&"show") && calls.contains(&"go"),
+            "{calls:?}"
+        );
+        assert!(names(&p).contains(&"run"), "{:?}", names(&p));
+        // C reads `va_arg(ap, char *)` once the type is gone
+        let (text, p) = read_c(
+            Lang::C,
+            "",
+            "void f(va_list ap) { char *s = va_arg(ap, char *); }\n",
+        );
+        assert_eq!(p.errors, 0, "{text}");
+    }
+
+    #[test]
+    fn c_macros_that_open_a_block_or_keep_their_code() {
+        let defines = "#define UNIT_BEGIN \\\n  (void)arg; \\\n  {\n#define UNIT_END \\\n  } \\\nabort: \\\n  return 1;\n\
+                       #define VERBOSE(x) x\n#define VERBOSE(x) nop()\n\
+                       #define PROBE(ctx, ev, ...) probe(ctx, ev __VA_OPT__(,) __VA_ARGS__)\n";
+        let src = "static int t(const char *arg)\n{\n  UNIT_BEGIN\n  VERBOSE(int n = count());\n  PROBE(net, open);\n  PROBE(net, close, n);\n  UNIT_END\n}\n";
+        let (text, p) = read_c(Lang::C, defines, src);
+        assert_eq!(p.errors, 0, "{text}");
+        let flat: String = text.split_whitespace().collect();
+        assert!(
+            flat.contains("intn=count()")
+                && flat.contains("probe(net,open)")
+                && flat.contains("probe(net,close,n)"),
+            "{text}"
+        );
+        // C++: a macro that declares `Guard name{m}`, then `;`; digit separators inside the arguments
+        let defines = "#define LOCK(cs) Guard name{cs}\n#define LIMITED(c, n) for (unsigned _k{n}; c && _k; --_k)\n";
+        let (text, p) = read_c(
+            Lang::Cpp,
+            defines,
+            "void f() {\n  LOCK(m);\n  LIMITED(ok(), 10'000) { g(); }\n}\n",
+        );
+        assert_eq!(p.errors, 0, "{text}");
+        assert!(text.contains("_k{10'000}"), "{text}");
+    }
+
+    #[test]
+    fn a_macro_of_one_branch_stays_out_of_the_other() {
+        let src = "#ifdef _WIN32\n#define lock(m) Acquire(m)\n#else\nstatic void lock(int *m) { spin(m); }\n#endif\nvoid u(int *m) { lock(m); }\n";
+        let (text, p) = read_c(Lang::C, "", src);
+        assert!(!text.contains("void Acquire"), "{text}");
+        assert!(names(&p).contains(&"lock"));
+    }
+
+    #[test]
+    fn conditional_lines_inside_a_list() {
+        // no `#else`, an `#error` between the values; a Windows line break after a `\`
+        let src = "static const char *const protos[] = {\n#ifndef NO_DICT\n  \"dict\",\n#endif\n#ifdef X\n#error \"no\"\n#endif\n  0\n};\n";
+        let halves = crate::macros::variants(src.as_bytes()).unwrap();
+        assert_eq!(
+            run(Lang::C, std::str::from_utf8(&halves[0]).unwrap()).errors,
+            0
+        );
+        let crlf = "#define M(a) \\\r\n  do { a; } while(0)\r\nint x;\r\n";
+        let (text, p) = read_c(Lang::C, "", crlf);
+        assert_eq!(p.errors, 0, "{text:?}");
+    }
+
+    #[test]
+    fn a_function_picked_by_a_condition_is_used() {
+        let p = run(
+            Lang::C,
+            "static int a(void) { return 1; }\nstatic int b(void) { return 2; }\nvoid *pick(int c) { return (void *)(c ? a : b); }\n",
+        );
+        let used: Vec<&str> = p
+            .refs
+            .iter()
+            .filter(|r| r.kind == "callback")
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(used.contains(&"a") && used.contains(&"b"), "{used:?}");
+    }
+
+    #[test]
+    fn flow_read_as_typescript() {
+        let src = "export opaque type ID: string = string;\nexport type Props<+T> = {|\n  +name: ?string,\n  -id /* note */: number,\n  +[key: string]: mixed,\n  ...Base,\n  ...\n|};\nconst o = {...a.b, ...rest};\n";
+        let ts = flow_as_ts(src.as_bytes()).unwrap();
+        assert_eq!(ts.len(), src.len());
+        let ts = std::str::from_utf8(&ts).unwrap();
+        assert_eq!(run(Lang::Tsx, ts).errors, 0, "{ts}");
+        assert!(ts.contains("{...a.b,"), "{ts}");
+    }
+
+    #[test]
+    fn not_code_nor_the_project_s() {
+        assert_eq!(
+            skip_reason(b"<?xml version=\"1.0\"?>\n<TS version=\"2.1\">"),
+            Some("not code")
+        );
+        assert_eq!(
+            skip_reason(b"<!DOCTYPE TS>\n<TS version=\"2.1\">"),
+            Some("not code")
+        );
+        assert_eq!(
+            skip_reason(b"(function(){function r(e,n,t){function o(i,f){}}})()"),
+            Some("bundled")
+        );
+        assert_eq!(
+            skip_reason(b"/******/ (() => { // webpackBootstrap\n"),
+            Some("bundled")
+        );
+        assert_eq!(skip_reason(b"const a = 1 < 2;\n"), None);
+        assert!(is_test_path("fixtures/dom/src/App.js"));
+        assert!(is_test_path("src/__fixtures__/input.ts"));
+    }
+
+    #[test]
+    fn python_functions_found_by_their_prefix() {
+        let p = run(
+            Lang::Python,
+            "def bench_a(d):\n    pass\n\ndef helper():\n    pass\n\ndef collect():\n    for n in globals():\n        if n.startswith('bench_'):\n            yield n\n",
+        );
+        let get = |n: &str| p.syms.iter().find(|s| s.name == n).unwrap();
+        assert!(get("bench_a").implicit && !get("helper").implicit);
     }
 
     fn run(lang: Lang, src: &str) -> Parsed {

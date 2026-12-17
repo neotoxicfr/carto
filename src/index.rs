@@ -491,7 +491,9 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     // JavaScript with Flow types (`x: number`, `type T = ...`): the TypeScript grammar reads them
                     let whole = match job.lang {
                         Lang::JavaScript if whole.errors > 0 => {
-                            match scan::parse(Lang::Tsx, src, parser, &queries[&Lang::Tsx]) {
+                            let ts = scan::flow_as_ts(src);
+                            let ts = ts.as_deref().unwrap_or(src);
+                            match scan::parse(Lang::Tsx, ts, parser, &queries[&Lang::Tsx]) {
                                 Ok(t) if t.errors < whole.errors => t,
                                 _ => whole,
                             }

@@ -34,13 +34,14 @@ carto impact --since <git-rev>             # what changed since main / HEAD~3 (w
 carto reach [entry-points-file] [--depth 12] [--list] [--loose]   # no file: carto.conf's entries
 carto dead [--min 70]                      # dead-code leads, surest first (score 0-100), then dead branches
 carto why <target> [--loose]               # why it is live (chain from an entry point) or dead
-carto dupes                                # identical, renamed, near-copy functions, copied fragments
+carto dupes                                # identical, renamed, near-copy functions, copied fragments (renamed too)
 carto report                               # one Markdown page: blocks, pivots, folder cycles
 carto html [--out file]                    # self-contained visual page (.carto/map.html)
 ```
 
 `carto.conf` at the repository's root (committed): `exclude <path>` and `entry <pattern>` lines (`entry stage_*`)
-for functions called from outside or by name. Add the entries `why` reports as missing.
+for functions called from outside or by name, `macro <NAME>` for a C/C++ macro to read as blank, `trace <file>`
+for the names a real run showed (lcov or a profiler's report). Add the entries `why` reports as missing.
 
 `reach` takes a text file, one target per line (functions called from outside: `main`, a game loop, route
 handlers...), and lists everything reached from them.
@@ -54,11 +55,10 @@ Links are made **by name**, without compiling; each carries a confidence.
   marked `?`; check them in the code.
 
 What carto does not see:
-- calls built at run time (`getattr(obj, name)()`, tables filled elsewhere, reflection);
-- C/C++ split by `#ifdef` into halves that do not parse, or macros that build code (`macro NAME` in carto.conf
-  fixes the second kind; the report lists the badly read files);
-- standard-library names (`push`, `append`...), linked only within their own file;
-- a fragment copied with its variables renamed (`dupes` finds fragments of about 6 lines up, names kept).
+- calls built at run time (`getattr(obj, name)()`, tables filled elsewhere, reflection): kept out of `dead` when
+  the name is written somewhere; otherwise give carto a real run's names with `trace <file>` in carto.conf;
+- C/C++ whose macros come from headers outside the repository (the report lists the badly read files);
+- standard-library names (`push`, `append`...), linked only within their own file.
 
 So:
 - no caller is not proof; before saying "unused", search the name with grep;

@@ -26,7 +26,7 @@ makes them noisy on a large multi-language repository.
 Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.5.0
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.6.0
 ```
 
 Then, at the root of a repository:
@@ -51,9 +51,9 @@ carto html                             # .carto/map.html, the visual map
 | `impact` | Everything that depends on the target, up to `--depth` levels; `--since <git revision>` takes what changed since then (working tree included) as the target. |
 | `outline` | One file's definitions: line, first line of their comment, how many call them, what they call. |
 | `reach` | What is reached from entry points listed in a file (a per-frame function, a `main`...), or from the `entry` lines of `carto.conf`. |
-| `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included), then what only those leads call. Each lead has a score: 100 when nothing could call it unseen, less for a public API, a method or a misread file (`--min` to filter). Names built at run time (`"stage_$x"`, `x_##f`) and functions the language or a framework runs (constructors, decorators, cgo exports) are left out. Leads to check, never a list to delete. A second section lists dead branches: the body of `if (0)` or `if false`, `#if 0`, statements after a `return`, `break`, `continue` or `throw`. |
+| `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included), then what only those leads call. Each lead has a score: 100 when nothing could call it unseen, less for a public API, a method or a misread file (`--min` to filter). Names built at run time (`"stage_$x"`, `x_##f`), functions the language, a framework or a runtime runs (constructors, decorators, cgo exports, a JS file's wrapping function, `render`), implementations of a method an interface or a base class declares, and names a `trace` shows running are left out. Leads to check, never a list to delete. A second section lists dead branches: the body of `if (0)` or `if false`, `#if 0`, statements after a `return`, `break`, `continue` or `throw`. |
 | `why` | Why a definition is live (the chain of calls from an entry point) or listed as dead (and where else its name is written). |
-| `dupes` | Copies: identical functions, functions identical but for names and values, families of near copies (about 80 % of their code in common, MinHash), and fragments of 6 lines or more found in two functions that differ around them. |
+| `dupes` | Copies: identical functions, functions identical but for names and values, families of near copies (about 80 % of their code in common, MinHash), fragments of 6 lines or more found in two functions that differ around them, and fragments of 8 lines or more copied with their local names changed. |
 | `map` | Text map for an agent: files, definitions with their line and the first line of their comment. Over budget, the most central definitions are kept (a PageRank of the call graph); `--focus <file, folder or name>` ranks around that area first, `--scope` keeps only one area. |
 | `report` | One Markdown page: languages, blocks, links between blocks, pivot functions, folder cycles, cross-language calls, how well the code was read. |
 | `html` | One self-contained page (no outside resource): blocks as circles, their links, a click for details. |
@@ -68,10 +68,13 @@ An optional file at the repository's root, committed with the code, read by ever
 exclude third_party/     # paths index leaves out (gitignore syntax)
 entry stage_*            # called from outside or by name: never dead, roots for reach and why
 macro LS_TEST            # a C/C++ macro to read as blank, with the (...) after it
+trace run.lcov           # names seen running (lcov, a profiler's report, a log): never dead
 ```
 
 C and C++ calling-convention and export macros (`WINAPI`, `VKAPI_CALL`, the repository's own
-`#define EXPORT __attribute__((...))`) are read as blank without being listed.
+`#define EXPORT __attribute__((...))`) are read as blank without being listed. The repository's macros with
+parameters are expanded before reading, as the compiler would (a file's own definition first), and a file whose
+`#ifdef`/`#else` halves do not parse together is also read one half at a time.
 
 ## How it works
 
@@ -80,7 +83,10 @@ sure it is:
 
 - `file`, `dir`: defined in the same file, in the same folder;
 - `type`: a qualified call (`Foo::new`, `Self::f`, `self.f()`, `this.f()`) to that type's method;
-- `import`: a name the file imports, or `m.f()` on an imported module, in that module (Python, JS/TS, Go);
+- `import`: a name the file imports, or `m.f()` on an imported module, in that module (Python, JS/TS, Go). A
+  bare JS/TS import goes through tsconfig `paths`, the repository's packages by their `package.json` name, then
+  the one file whose path ends like it; a declared dependency leaves the repository. A Python module found in
+  several places is the one nearest the importing file;
 - `unique`: the only definition of that name in the language;
 - `ffi`: a **declared** cross-language call (`extern "C"` block in Rust, Rust `extern "C"`/`#[no_mangle]` function);
 - `ambiguous`: several candidates (6 at most), shown only with `--loose`;
@@ -98,14 +104,10 @@ To keep the graph readable, it leaves out what says almost nothing:
 - a call into a module from outside the repository (`json.dumps`, `fmt.Println`);
 - a call from production code into tests.
 
-Its limits:
-- C/C++ code split by `#ifdef` into halves that do not parse alone, or macros that build code (`DEFINE_OP(x)`), is
-  misread; the report lists those files, and `macro` lines in carto.conf fix the second kind;
-- calls built at run time (`getattr(obj, name)()`, `table[i]()` filled elsewhere, reflection) stay invisible: a
-  name written in a string is only a `weak` link;
-- a JavaScript package imported by its name (`@scope/pkg`), or a Python module found in two places, is linked by
-  name, not by import;
-- fragments are found from about 6 lines up, names kept: a fragment copied with its variables renamed is not.
+What no reading without running can see: a call whose target is only known at run time (`getattr(obj, name)()`,
+a table filled from a config, reflection). carto keeps such functions out of `dead` when their name is written
+anywhere (a `weak` link) or built from a prefix (`"on_" + x`); for the rest, give it a `trace` of a real run. The
+report lists the files still misread (C/C++ whose macros come from headers outside the repository).
 
 Languages read: C, C++, Rust, Go, Python, JavaScript, TypeScript/TSX, Java, C#, Bash. Adding a language means
 adding its grammar and query in `src/lang.rs`.

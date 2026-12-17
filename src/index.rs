@@ -186,6 +186,198 @@ fn go_modules(root: &Path, tx: &Connection) -> anyhow::Result<Vec<(String, Strin
 }
 
 /// `dir/rel` with `.` and `..` resolved, `/` separated.
+/// A folder of the repository holding a `package.json`, a `tsconfig.json` or a `jsconfig.json`: what JS/TS
+/// imports of a bare name (`@scope/pkg`, `@app/x`) lead to from the files under it.
+#[derive(Debug, Default, Clone)]
+pub struct JsRoot {
+    pub dir: String,
+    /// The package's name, and its entry files (repository paths, extension optional).
+    pub name: Option<String>,
+    pub entries: Vec<String>,
+    /// The packages it depends on: an import of one of them leaves the repository.
+    pub deps: Option<Vec<String>>,
+    /// tsconfig `baseUrl` and `paths` (repository paths, `*` kept).
+    pub base: Option<String>,
+    pub paths: Vec<(String, Vec<String>)>,
+}
+
+impl JsRoot {
+    pub fn print(&self) -> String {
+        format!(
+            "js:{}={:?}{:?}{:?}{:?}{:?}",
+            self.dir, self.name, self.entries, self.deps, self.base, self.paths
+        )
+    }
+}
+
+/// JSON with comments and trailing commas, as tsconfig allows, made plain.
+fn jsonc(t: &str) -> String {
+    let b = t.as_bytes();
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'"' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            let j = (j + 1).min(b.len());
+            out.push_str(&t[i..j]);
+            i = j;
+        } else if t[i..].starts_with("//") {
+            i = t[i..].find('\n').map_or(b.len(), |e| i + e);
+        } else if t[i..].starts_with("/*") {
+            i = t[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+        } else if b[i] == b',' && t[i + 1..].trim_start().starts_with(['}', ']']) {
+            i += 1;
+        } else {
+            let ch = t[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Every folder from a JS/TS file up to the root that holds a package.json or a ts/jsconfig.
+fn js_roots(root: &Path, tx: &Connection) -> anyhow::Result<Vec<JsRoot>> {
+    let dirs: Vec<String> = tx
+        .prepare(
+            "select distinct path from files where lang in ('javascript', 'typescript', 'tsx')",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .filter_map(|p| {
+            p.ok().map(|p| {
+                p.rsplit_once('/')
+                    .map_or(String::new(), |(d, _)| d.to_owned())
+            })
+        })
+        .collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for d in dirs {
+        let mut cur = Some(d);
+        while let Some(c) = cur {
+            if !seen.insert(c.clone()) {
+                break;
+            }
+            let read = |f: &str| -> Option<serde_json::Value> {
+                let t = std::fs::read_to_string(root.join(&c).join(f)).ok()?;
+                serde_json::from_str(&jsonc(&t)).ok()
+            };
+            let mut r = JsRoot {
+                dir: c.clone(),
+                ..JsRoot::default()
+            };
+            let mut found = false;
+            if let Some(p) = read("package.json") {
+                found = true;
+                r.name = p["name"].as_str().map(str::to_owned);
+                let mut entries: Vec<String> = Vec::new();
+                for k in ["source", "module", "main", "types", "browser"] {
+                    entries.extend(p[k].as_str().map(str::to_owned));
+                }
+                // exports: "./x" or {".": "./x"} or {".": {"import": "./x", ...}}
+                let dot = if p["exports"].is_object() {
+                    &p["exports"]["."]
+                } else {
+                    &p["exports"]
+                };
+                match dot {
+                    serde_json::Value::String(s) => entries.push(s.clone()),
+                    serde_json::Value::Object(o) => {
+                        entries.extend(o.values().filter_map(|v| v.as_str().map(str::to_owned)))
+                    }
+                    _ => {}
+                }
+                entries.extend(["src/index", "index", "lib/index"].map(str::to_owned));
+                r.entries = entries
+                    .iter()
+                    .map(|e| join(&c, e.trim_start_matches("./")))
+                    .collect();
+                let mut deps = Vec::new();
+                for k in [
+                    "dependencies",
+                    "devDependencies",
+                    "peerDependencies",
+                    "optionalDependencies",
+                ] {
+                    if let Some(o) = p[k].as_object() {
+                        deps.extend(o.keys().cloned());
+                    }
+                }
+                deps.sort();
+                r.deps = Some(deps);
+            }
+            for f in ["tsconfig.json", "jsconfig.json"] {
+                if read(f).is_none() {
+                    continue;
+                }
+                found = true;
+                // `extends` followed: an option set nearer wins; its paths are from the file that sets them
+                let (mut base, mut paths) = (None, None);
+                let mut at = join(&c, f);
+                for _ in 0..4 {
+                    let Some(t) = std::fs::read_to_string(root.join(&at))
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&jsonc(&t)).ok())
+                    else {
+                        break;
+                    };
+                    let here = at
+                        .rsplit_once('/')
+                        .map_or(String::new(), |(d, _)| d.to_owned());
+                    let o = &t["compilerOptions"];
+                    if base.is_none() {
+                        base = o["baseUrl"]
+                            .as_str()
+                            .map(|b| join(&here, b.trim_start_matches("./")));
+                    }
+                    if paths.is_none() && o["paths"].is_object() {
+                        paths = Some((o["paths"].clone(), base.clone().unwrap_or(here.clone())));
+                    }
+                    match t["extends"].as_str() {
+                        Some(e) if e.starts_with('.') => {
+                            let e = if e.ends_with(".json") {
+                                e.to_owned()
+                            } else {
+                                format!("{e}.json")
+                            };
+                            at = join(&here, &e);
+                        }
+                        _ => break,
+                    }
+                }
+                let (ps, from): (serde_json::Value, String) = paths.unwrap_or_default();
+                if let Some(ps) = ps.as_object() {
+                    for (k, v) in ps {
+                        let to = v
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str())
+                            .map(|x| join(&from, x.trim_start_matches("./")))
+                            .collect();
+                        r.paths.push((k.clone(), to));
+                    }
+                }
+                r.paths.sort();
+                r.base = base;
+                break;
+            }
+            if found {
+                out.push(r);
+            }
+            cur = (!c.is_empty()).then(|| {
+                c.rsplit_once('/')
+                    .map_or(String::new(), |(p, _)| p.to_owned())
+            });
+        }
+    }
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    Ok(out)
+}
+
 pub fn join(dir: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
     for p in rel.split(['/', '\\']) {
@@ -407,6 +599,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .collect::<Result<_, _>>()?;
     let deps = crate_deps(root, &krates);
     let go_mods = go_modules(root, &tx)?;
+    let js = js_roots(root, &tx)?;
     let mut print: Vec<String> = deps
         .iter()
         .map(|(k, d)| {
@@ -420,6 +613,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .collect();
     print.sort();
     print.extend(go_mods.iter().map(|(d, m)| format!("go:{d}={m}")));
+    print.extend(js.iter().map(JsRoot::print));
     let print = print.join("\n");
     let before: Option<String> = tx
         .query_row("select value from meta where key = 'deps'", [], |r| {
@@ -432,7 +626,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
     )?;
     let changed = !gone.is_empty() || !parsed.is_empty() || before.as_ref() != Some(&print);
     if changed {
-        crate::resolve::rebuild(&tx, &deps, &go_mods)?;
+        crate::resolve::rebuild(&tx, &deps, &go_mods, &js)?;
     }
     tx.commit()?;
     let count = |q: &str| db.query_row(q, [], |r| r.get::<_, i64>(0));

@@ -261,18 +261,27 @@ struct Modules {
     py: HashMap<String, Vec<i64>>,
     go_dirs: HashMap<String, Vec<i64>>,
     go_mods: Vec<(String, String)>,
+    js: Vec<crate::index::JsRoot>,
+    /// JS/TS: every trailing part of a file's path without extension (`ui/kit`, `kit`) → its files.
+    js_tail: HashMap<String, Vec<i64>>,
     /// file → alias → (name, module)
     uses: HashMap<i64, HashMap<String, (Option<String>, String)>>,
 }
 
 impl Modules {
-    fn load(tx: &Transaction, go_mods: &[(String, String)]) -> anyhow::Result<Modules> {
+    fn load(
+        tx: &Transaction,
+        go_mods: &[(String, String)],
+        js: &[crate::index::JsRoot],
+    ) -> anyhow::Result<Modules> {
         let mut m = Modules {
             path: HashMap::new(),
             by_path: HashMap::new(),
             py: HashMap::new(),
             go_dirs: HashMap::new(),
             go_mods: go_mods.to_vec(),
+            js: js.to_vec(),
+            js_tail: HashMap::new(),
             uses: HashMap::new(),
         };
         let mut q = tx.prepare("select id, path, lang from files")?;
@@ -289,6 +298,17 @@ impl Modules {
                     }
                 }
                 "go" => m.go_dirs.entry(parent(&path)).or_default().push(id),
+                "javascript" | "typescript" | "tsx" => {
+                    let stem = [".d.ts", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+                        .iter()
+                        .find_map(|e| path.strip_suffix(e))
+                        .unwrap_or(&path);
+                    let stem = stem.strip_suffix("/index").unwrap_or(stem);
+                    let parts: Vec<&str> = stem.split('/').collect();
+                    for i in 0..parts.len() {
+                        m.js_tail.entry(parts[i..].join("/")).or_default().push(id);
+                    }
+                }
                 _ => {}
             }
             m.by_path.insert(path.clone(), id);
@@ -332,7 +352,20 @@ impl Modules {
                 match self.py.get(&rest).map(Vec::as_slice) {
                     None => Some(Vec::new()),
                     Some([one]) => Some(vec![*one]),
-                    Some(_) => None,
+                    // found in several places: the one nearest the importing file, if one is
+                    Some(many) => {
+                        let near = |id: &i64| {
+                            let p = &self.path[id].0;
+                            dir.split('/')
+                                .zip(p.split('/'))
+                                .take_while(|(a, b)| a == b)
+                                .count()
+                        };
+                        let best = many.iter().map(near).max()?;
+                        let at: Vec<i64> =
+                            many.iter().filter(|i| near(i) == best).copied().collect();
+                        (at.len() == 1).then_some(at)
+                    }
                 }
             }
             "go" => {
@@ -354,28 +387,151 @@ impl Modules {
                 Some(Vec::new())
             }
             _ if module.starts_with("./") || module.starts_with("../") => {
-                let t = crate::index::join(&dir, module);
-                let stem = t
-                    .strip_suffix(".js")
-                    .or_else(|| t.strip_suffix(".mjs"))
-                    .or_else(|| t.strip_suffix(".jsx"))
-                    .unwrap_or(&t);
-                let mut cands = vec![t.clone()];
-                for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
-                    cands.push(format!("{stem}.{ext}"));
-                    cands.push(format!("{t}/index.{ext}"));
-                }
-                exact(&cands)
+                exact(&js_files(&crate::index::join(&dir, module)))
             }
+            "javascript" | "typescript" | "tsx" => self.js_package(&dir, module, &exact),
             _ => None,
         }
     }
+}
+
+impl Modules {
+    /// A bare JS/TS import from a file in `dir`: a tsconfig path, a package of the repository, a dependency
+    /// (outside the repository: `Some(empty)`), or `None`.
+    fn js_package(
+        &self,
+        dir: &str,
+        module: &str,
+        exact: &dyn Fn(&[String]) -> Option<Vec<i64>>,
+    ) -> Option<Vec<i64>> {
+        let under = |r: &&crate::index::JsRoot| {
+            r.dir.is_empty() || dir == r.dir || dir.starts_with(&format!("{}/", r.dir))
+        };
+        // the folders above the file, nearest first
+        let mut above: Vec<&crate::index::JsRoot> = self.js.iter().filter(under).collect();
+        above.sort_by_key(|r| std::cmp::Reverse(r.dir.len()));
+        if let Some(ts) = above
+            .iter()
+            .find(|r| !r.paths.is_empty() || r.base.is_some())
+        {
+            for (pat, to) in &ts.paths {
+                let star = match pat.split_once('*') {
+                    Some((a, b)) => module
+                        .strip_prefix(a)
+                        .and_then(|r| r.strip_suffix(b))
+                        .map(str::to_owned),
+                    None => (module == pat).then(String::new),
+                };
+                if let Some(star) = star {
+                    let cands: Vec<String> = to
+                        .iter()
+                        .flat_map(|t| js_files(&t.replace('*', &star)))
+                        .collect();
+                    if let Some(f) = exact(&cands) {
+                        return Some(f);
+                    }
+                }
+            }
+            if let Some(f) = ts
+                .base
+                .as_ref()
+                .and_then(|b| exact(&js_files(&crate::index::join(b, module))))
+            {
+                return Some(f);
+            }
+        }
+        // a package of the repository, by its name
+        for r in &self.js {
+            let Some(name) = &r.name else { continue };
+            if module == name {
+                let cands: Vec<String> = r.entries.iter().flat_map(|e| js_files(e)).collect();
+                return exact(&cands);
+            }
+            if let Some(sub) = module
+                .strip_prefix(name.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                let mut cands = js_files(&crate::index::join(&r.dir, sub));
+                cands.extend(js_files(&crate::index::join(&r.dir, &format!("src/{sub}"))));
+                return exact(&cands);
+            }
+        }
+        // a dependency or Node's own module: outside the repository
+        let package = match module.strip_prefix('@') {
+            Some(_) => module.splitn(3, '/').take(2).collect::<Vec<_>>().join("/"),
+            None => module.split('/').next().unwrap_or(module).to_owned(),
+        };
+        let declared = above
+            .iter()
+            .filter_map(|r| r.deps.as_ref())
+            .any(|d| d.binary_search(&package).is_ok());
+        if declared || module.starts_with("node:") || NODE.contains(&package.as_str()) {
+            return Some(Vec::new());
+        }
+        // a module the runtime or the bundler provides: the one file of the repository its path ends with
+        let rest = module[package.len()..].trim_start_matches('/');
+        match self.js_tail.get(rest).map(Vec::as_slice) {
+            Some([one]) if !rest.is_empty() => Some(vec![*one]),
+            _ => None,
+        }
+    }
+}
+
+/// Node's own modules.
+const NODE: &[&str] = &[
+    "assert",
+    "buffer",
+    "child_process",
+    "cluster",
+    "crypto",
+    "dgram",
+    "dns",
+    "events",
+    "fs",
+    "http",
+    "http2",
+    "https",
+    "module",
+    "net",
+    "os",
+    "path",
+    "perf_hooks",
+    "process",
+    "querystring",
+    "readline",
+    "stream",
+    "string_decoder",
+    "timers",
+    "tls",
+    "url",
+    "util",
+    "v8",
+    "vm",
+    "worker_threads",
+    "zlib",
+];
+
+/// The files a JS/TS import path may name: as written, with an extension, or its folder's index.
+fn js_files(t: &str) -> Vec<String> {
+    let stem = t
+        .strip_suffix(".js")
+        .or_else(|| t.strip_suffix(".mjs"))
+        .or_else(|| t.strip_suffix(".jsx"))
+        .or_else(|| t.strip_suffix(".d.ts"))
+        .unwrap_or(t);
+    let mut cands = vec![t.to_owned()];
+    for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        cands.push(format!("{stem}.{ext}"));
+        cands.push(format!("{t}/index.{ext}"));
+    }
+    cands
 }
 
 pub fn rebuild(
     tx: &Transaction,
     deps: &crate::index::CrateDeps,
     go_mods: &[(String, String)],
+    js: &[crate::index::JsRoot],
 ) -> anyhow::Result<()> {
     tx.execute("delete from edges", [])?;
     let mut by_name: HashMap<String, Vec<Def>> = HashMap::new();
@@ -414,7 +570,7 @@ pub fn rebuild(
         "select r.src, r.file, r.name, r.kind, f.path, f.lang, f.test or coalesce(s.test, 0), r.qual, s.owner, f.imports, f.krate from refs r \
          join files f on f.id = r.file left join symbols s on s.id = r.src",
     )?;
-    let modules = Modules::load(tx, go_mods)?;
+    let modules = Modules::load(tx, go_mods, js)?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let (src, file): (Option<i64>, i64) = (r.get(0)?, r.get(1)?);

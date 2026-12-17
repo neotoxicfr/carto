@@ -1,0 +1,4 @@
+{
+  "name": "@acme/util",
+  "main": "dist/index.js"
+}

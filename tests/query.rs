@@ -508,3 +508,35 @@ fn c_macros_are_expanded() {
         "alt.c:3  alt  (file)\n"
     );
 }
+
+#[test]
+fn packages_by_name_and_nearest_module() {
+    let root = fixture("mono", "links");
+    carto(&root, &["index"]);
+    let callers = |t: &str| carto(&root, &["callers", t, "--loose"]);
+    // a package of the repository by its name, a tsconfig path
+    assert_eq!(
+        callers("packages/util/src/index.ts:pad"),
+        "packages/web/src/page.ts:5  page  (import)\n"
+    );
+    assert_eq!(callers("packages/web/src/lib/text.ts:pad"), "");
+    assert_eq!(
+        callers("slug"),
+        "packages/web/src/page.ts:5  page  (import)\n"
+    );
+    // a Python module in two places: the one beside the file
+    assert_eq!(
+        callers("tools/one/helpers.py:clean"),
+        "tools/one/run.py:4  main  (import)\n"
+    );
+    assert_eq!(callers("tools/two/helpers.py:clean"), "");
+    // a module the runtime provides, found by its path; a path from an extended tsconfig
+    assert_eq!(
+        callers("runtime/ui/kit.tsx:Panel"),
+        "mods/fov/src/view.tsx:4  view  (import)\n"
+    );
+    assert_eq!(
+        callers("mods/fov/src/panel.tsx:Panel"),
+        "mods/fov/src/view.tsx:4  view  (import)\n"
+    );
+}

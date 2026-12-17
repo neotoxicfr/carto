@@ -92,7 +92,7 @@ enum Cmd {
         #[arg(long)]
         loose: bool,
     },
-    /// Functions with the same body.
+    /// Copied code: functions with the same body (local names changed or not), near copies, copied fragments.
     Dupes,
     /// A condensed text map for an agent's prompt: files, definitions with their line and comment.
     Map {

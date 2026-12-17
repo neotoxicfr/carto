@@ -15,7 +15,7 @@ blocks, probable dead code, copies, and a text map sized for a prompt. Offline, 
 carto reads a repository with [tree-sitter](https://tree-sitter.github.io/) grammars, stores its definitions and
 the links between them in a SQLite database (`.carto/graph.db`), then answers questions. One executable, no
 service, no network call, no language model: it is fast and costs nothing to run. On a 1.2-million-line
-repository in nine languages, a full read takes 5 s and an update after one changed file under 2 s.
+repository in nine languages, a full read takes 11 s and an update after one changed file under 5 s.
 
 It builds on what [code-review-graph](https://github.com/tirth8205/code-review-graph) (call graph, change
 impact) and [Graphify](https://github.com/Graphify-Labs/graphify) (blocks, visual map) do best, and fixes what
@@ -26,7 +26,7 @@ makes them noisy on a large multi-language repository.
 Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.6.0
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.6.1
 ```
 
 Then, at the root of a repository:
@@ -121,8 +121,9 @@ adding its grammar and query in `src/lang.rs`.
 
 ## With Claude Code
 
-The [`skill/`](skill/SKILL.md) folder holds a skill that tells the agent when and how to use carto: text map at
-the top of agent prompts, `impact` before a change, `dead` and `dupes` as leads.
+The [`skill/`](skill/SKILL.md) folder holds a skill that makes carto the agent's way into any code: recipes to
+discover a repository, change a function, review a diff, audit, debug across files, clean up and brief agents,
+and how far to trust each answer. Copy it to `~/.claude/skills/carto/`.
 
 ## License
 

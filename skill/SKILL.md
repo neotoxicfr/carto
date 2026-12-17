@@ -27,12 +27,16 @@ carto map [--budget 60] [--scope src/x/] [--tests]   # text map, budget in KB (6
 carto callers <target> [--loose]           # target: name, path:name, or a file
 carto callees <target> [--loose]
 carto impact <target> [--depth 3] [--loose]
-carto reach <entry-points-file> [--depth 12] [--list] [--loose]
-carto dead                                 # dead-code leads
+carto reach [entry-points-file] [--depth 12] [--list] [--loose]   # no file: carto.conf's entries
+carto dead [--min 70]                      # dead-code leads, surest first (score 0-100)
+carto why <target> [--loose]               # why it is live (chain from an entry point) or dead
 carto dupes                                # identical, renamed and near-copy functions
 carto report                               # one Markdown page: blocks, pivots, folder cycles
 carto html [--out file]                    # self-contained visual page (.carto/map.html)
 ```
+
+`carto.conf` at the repository's root (committed): `exclude <path>` and `entry <pattern>` lines (`entry stage_*`)
+for functions called from outside or by name. Add the entries `why` reports as missing.
 
 `reach` takes a text file, one target per line (functions called from outside: `main`, a game loop, route
 handlers...), and lists everything reached from them.
@@ -42,7 +46,8 @@ handlers...), and lists everything reached from them.
 Links are made **by name**, without compiling; each carries a confidence.
 - `file`, `dir`, `type`, `unique`, `ffi`: sure in practice, shown by default. A function passed as a value
   (thread entry, callback, handler table) is linked as a `callback`.
-- `ambiguous`: several possible definitions; only with `--loose`, check them in the code.
+- `ambiguous` (several possible definitions) and `weak` (the name written in a string): only with `--loose`,
+  marked `?`; check them in the code.
 
 What carto does not see:
 - function pointers kept in variables, dynamic calls, reflection;
@@ -52,6 +57,8 @@ What carto does not see:
 
 So:
 - no caller is not proof; before saying "unused", search the name with grep;
+- before reporting dead code, run `carto why <name>`: it gives the chain that keeps it alive, or where else
+  its name is written;
 - `dead` already drops names written elsewhere in the repository (strings, config, docs) and names built at
   run time, but a lead still has to be checked;
 - say "according to the map" for any result not checked in the code.

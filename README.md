@@ -26,7 +26,7 @@ makes them noisy on a large multi-language repository.
 Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.2.0
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.3.0
 ```
 
 Then, at the root of a repository:
@@ -47,12 +47,22 @@ carto html                             # .carto/map.html, the visual map
 | `index` | Reads the repository (`.gitignore` honoured, `--exclude` on top); generated and minified files are listed, not read. |
 | `callers`, `callees` | Incoming or outgoing calls of a name, of `path:name` or of a file, with each link's confidence. |
 | `impact` | Everything that depends on the target, up to `--depth` levels. |
-| `reach` | What is reached from entry points listed in a file (a per-frame function, a `main`...). |
-| `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included). Names built at run time (`"stage_$x"`, `x_##f`) are left out. Leads to check, never a list to delete. |
+| `reach` | What is reached from entry points listed in a file (a per-frame function, a `main`...), or from the `entry` lines of `carto.conf`. |
+| `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included), then what only those leads call. Each lead has a score: 100 when nothing could call it unseen, less for a public API, a method or a misread file (`--min` to filter). Names built at run time (`"stage_$x"`, `x_##f`) and functions the language or a framework runs (constructors, decorators, cgo exports) are left out. Leads to check, never a list to delete. |
+| `why` | Why a definition is live (the chain of calls from an entry point) or listed as dead (and where else its name is written). |
 | `dupes` | Copies: identical functions, functions identical but for names and values, and families of near copies (about 80 % of their code in common, MinHash). |
 | `map` | Text map for an agent: files, definitions with their line and the first line of their comment; over budget, the most called first, then folders. `--scope` for one area. |
 | `report` | One Markdown page: languages, blocks, links between blocks, pivot functions, folder cycles, cross-language calls, how well the code was read. |
 | `html` | One self-contained page (no outside resource): blocks as circles, their links, a click for details. |
+
+## carto.conf
+
+An optional file at the repository's root, committed with the code, read by every command:
+
+```text
+exclude third_party/     # paths index leaves out (gitignore syntax)
+entry stage_*            # called from outside or by name: never dead, roots for reach and why
+```
 
 ## How it works
 
@@ -63,7 +73,9 @@ sure it is:
 - `type`: a qualified call (`Foo::new`, `Self::f`, `self.f()`, `this.f()`) to that type's method;
 - `unique`: the only definition of that name in the language;
 - `ffi`: a **declared** cross-language call (`extern "C"` block in Rust, Rust `extern "C"`/`#[no_mangle]` function);
-- `ambiguous`: several candidates (6 at most), shown only with `--loose`.
+- `ambiguous`: several candidates (6 at most), shown only with `--loose`;
+- `weak`: the function's name written in a string (`register("stage_fetch")`), in any language, shown only with
+  `--loose`. With `--loose`, what only these uncertain links reach is marked `?`.
 
 A function passed as a value (a thread entry, a callback, a handler table: `CreateThread(.., worker, ..)`,
 `.map(double)`, `{ "read", on_read }`) is linked too, as a `callback`, unless the file also declares that name

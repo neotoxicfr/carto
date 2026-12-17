@@ -183,6 +183,20 @@ fn entry_reason(
     }
 }
 
+/// Methods an interface or a base class of the same language declares: called through it.
+fn through_interfaces(db: &Connection) -> anyhow::Result<HashSet<i64>> {
+    Ok(db
+        .prepare(
+            "select s.id from symbols s join files f on f.id = s.file \
+             where (s.kind = 'method' or s.owner is not null) and exists (select 1 from abstracts a \
+             join files g on g.id = a.file where a.name = s.name and (g.lang = f.lang \
+             or (g.lang in ('c','cpp') and f.lang in ('c','cpp')) \
+             or (g.lang in ('javascript','typescript','tsx') and f.lang in ('javascript','typescript','tsx'))))",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
 /// Why `target` is live (the shortest chain of calls from an entry point) or listed as dead (no link, and where
 /// else its name is written, if anywhere).
 pub fn why(
@@ -216,11 +230,24 @@ pub fn why(
             ))
         })
     };
+    let through = through_interfaces(db)?;
+    let seen = traced(root, &cfg.traces)?;
+    let reason = |id: i64, n: &str, t: bool, f: bool, i: bool| -> Option<&'static str> {
+        entry_reason(n, t, f, i, cfg).or_else(|| {
+            if through.contains(&id) {
+                Some("an implementation of a method an interface or a base class declares")
+            } else if seen.contains(n) {
+                Some("seen running (a trace in carto.conf)")
+            } else {
+                None
+            }
+        })
+    };
     let mut out = Vec::new();
     for id in resolve_target(db, target)? {
         let (name, test, ffi, implicit, path, line) = row(id)?;
         out.push(format!("{path}:{line}  {name}"));
-        if let Some(r) = entry_reason(&name, test, ffi, implicit, cfg) {
+        if let Some(r) = reason(id, &name, test, ffi, implicit) {
             out.push(format!("  live: an entry point, {r}"));
             continue;
         }
@@ -238,7 +265,7 @@ pub fn why(
                 }
                 parent.insert(c, s);
                 let (n, t, f, i, ..) = row(c)?;
-                if entry_reason(&n, t, f, i, cfg).is_some() {
+                if reason(c, &n, t, f, i).is_some() {
                     found = Some(c);
                     break;
                 }
@@ -252,7 +279,7 @@ pub fn why(
             let (n, t, f, i, ..) = row(s)?;
             out.push(format!(
                 "  live: reached from {n} ({})",
-                entry_reason(&n, t, f, i, cfg).unwrap_or("")
+                reason(s, &n, t, f, i).unwrap_or("")
             ));
             while s != id {
                 let (n, .., p, l) = row(s)?;
@@ -274,7 +301,14 @@ pub fn why(
                 some.join(", ")
             ));
         } else {
-            let places = mentions(root, &crate::index::excludes(db)?, &name, &path, line)?;
+            // a trace names what did not run too: not a use
+            let mut exclude = crate::index::excludes(db)?;
+            exclude.extend(
+                cfg.traces
+                    .iter()
+                    .map(|t| format!("/{}", t.trim_start_matches("./"))),
+            );
+            let places = mentions(root, &exclude, &name, &path, line)?;
             if places.is_empty() {
                 out.push(
                     "  dead lead: no link, and its name is written nowhere else in the repository"
@@ -535,25 +569,24 @@ pub fn dead(
             ))
         })?
         .collect::<Result<_, _>>()?;
+    let through = through_interfaces(db)?;
+    let seen = traced(root, &cfg.traces)?;
     let worth = |c: &Cand| {
         plausible(&c.2)
             && !cfg.entry(&c.2)
-            && !(is_js(&c.0) && handler(&c.2))
+            && !(is_js(&c.0) && (handler(&c.2) || protocol(&c.2)))
             && !c.0.ends_with(".d.ts")
+            && !through.contains(&c.5)
+            && !seen.contains(&c.2)
     };
-    let cands: Vec<&Cand> = all
-        .iter()
-        .filter(|c| {
-            !c.6 && plausible(&c.2)
-                && !cfg.entry(&c.2)
-                && !(is_js(&c.0) && handler(&c.2))
-                && !c.0.ends_with(".d.ts")
-        })
-        .collect();
+    let cands: Vec<&Cand> = all.iter().filter(|c| !c.6 && worth(c)).collect();
     let names: HashSet<&str> = cands.iter().map(|c| c.2.as_str()).collect();
     // how many times each candidate name is written anywhere in the repository
     let exclude = crate::index::excludes(db)?;
-    let files = text_files(root, &exclude)?;
+    let mut files = text_files(root, &exclude)?;
+    // a trace names what ran, and what did not (lcov's `FNDA:0,f`): not a use
+    let traces: Vec<std::path::PathBuf> = cfg.traces.iter().map(|t| root.join(t)).collect();
+    files.retain(|p| !traces.iter().any(|t| same_file(t, p)));
     let (counts, built): (HashMap<String, usize>, HashSet<String>) = files
         .par_iter()
         .map(|p| {
@@ -693,6 +726,58 @@ fn is_js(path: &str) -> bool {
         .any(|e| path.ends_with(e))
 }
 
+/// The names a trace shows running: from lcov, the functions run at least once (`FNDA:<count>,<name>`, count
+/// above 0); from anything else (a profiler's report, a log), every word.
+fn traced(root: &Path, traces: &[String]) -> anyhow::Result<HashSet<String>> {
+    let mut seen = HashSet::new();
+    for t in traces {
+        let path = root.join(t);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("trace {}: {e}", path.display()))?;
+        let lcov = text.lines().any(|l| l.starts_with("FNDA:"));
+        for line in text.lines() {
+            if lcov {
+                if let Some((n, name)) = line.strip_prefix("FNDA:").and_then(|r| r.split_once(','))
+                    && n.trim().parse::<u64>().is_ok_and(|n| n > 0)
+                {
+                    // a mangled or qualified name ends with the function's own
+                    seen.extend(words(name).last().map(str::to_owned));
+                    seen.insert(name.trim().to_owned());
+                }
+            } else {
+                seen.extend(words(line).map(str::to_owned));
+            }
+        }
+    }
+    Ok(seen)
+}
+
+/// Methods a browser, React or the language itself calls on an object: `connectedCallback`, `render`,
+/// `toJSON`...
+fn protocol(name: &str) -> bool {
+    matches!(
+        name,
+        "constructor"
+            | "render"
+            | "connectedCallback"
+            | "disconnectedCallback"
+            | "adoptedCallback"
+            | "attributeChangedCallback"
+            | "componentDidMount"
+            | "componentDidUpdate"
+            | "componentWillUnmount"
+            | "shouldComponentUpdate"
+            | "getDerivedStateFromProps"
+            | "getSnapshotBeforeUpdate"
+            | "componentDidCatch"
+            | "getDerivedStateFromError"
+            | "handleEvent"
+            | "toString"
+            | "toJSON"
+            | "valueOf"
+    )
+}
+
 /// JavaScript event handlers the browser calls: onclick, onmessage...
 fn handler(name: &str) -> bool {
     name.len() > 3 && name.starts_with("on") && name[2..].chars().all(|c| c.is_ascii_lowercase())
@@ -729,6 +814,13 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Every text file of the repository (code or not), with the index's exclusions.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 fn text_files(root: &Path, exclude: &[String]) -> anyhow::Result<Vec<std::path::PathBuf>> {
     let mut ov = ignore::overrides::OverrideBuilder::new(root);
     for g in exclude {

@@ -586,6 +586,10 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
             for (a, b, why) in &p.branches {
                 ins.execute(params![file, a, b, why])?;
             }
+            let mut ins = tx.prepare_cached("insert into abstracts(file, name) values (?1,?2)")?;
+            for a in &p.abstracts {
+                ins.execute(params![file, a])?;
+            }
         }
     }
     tx.execute(

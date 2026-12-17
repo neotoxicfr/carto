@@ -5,6 +5,7 @@
 //! exclude third_party/
 //! entry stage_*        # called by name at run time
 //! macro EXPORT_API     # a C/C++ macro to read as blank
+//! trace run.lcov       # names seen running (lcov, a profiler's output, a log): never dead
 //! ```
 
 use std::path::Path;
@@ -14,6 +15,7 @@ pub struct Config {
     pub exclude: Vec<String>,
     pub entries: Vec<String>,
     pub macros: Vec<String>,
+    pub traces: Vec<String>,
 }
 
 impl Config {
@@ -47,8 +49,9 @@ fn parse(text: &str) -> anyhow::Result<Config> {
             "exclude" => c.exclude.push(value.to_owned()),
             "entry" => c.entries.push(value.to_owned()),
             "macro" => c.macros.push(value.to_owned()),
+            "trace" => c.traces.push(value.to_owned()),
             _ => anyhow::bail!(
-                "line {}: unknown setting `{key}` (exclude, entry, macro)",
+                "line {}: unknown setting `{key}` (exclude, entry, macro, trace)",
                 i + 1
             ),
         }

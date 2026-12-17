@@ -63,6 +63,9 @@ pub struct Parsed {
     pub uses: Vec<Use>,
     /// Code that cannot run: (first line, last line, why).
     pub branches: Vec<(u32, u32, String)>,
+    /// Methods an interface, a trait or a base class declares (`virtual`, `abstract`): an implementation of
+    /// one is called through it.
+    pub abstracts: Vec<String>,
 }
 
 /// Code that cannot run, read from the syntax alone: the body of `if (0)`, `if false`, `#if 0`, and statements
@@ -556,6 +559,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
     out.branches = dead_branches(src, root);
+    out.abstracts = abstract_methods(lang, src, root);
     if lang == Lang::Rust {
         out.imports = rust_imports(src);
     }
@@ -704,6 +708,76 @@ fn is_rust_ffi(src: &[u8], node: Node) -> bool {
     head(src, node).contains("extern \"") || before(src, node, 80).contains("no_mangle")
 }
 
+/// The names of the methods an interface or a base class declares for others to implement.
+fn abstract_methods(lang: Lang, src: &[u8], root: Node) -> Vec<String> {
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    let mut out: Vec<String> = Vec::new();
+    let mut c = root.walk();
+    'walk: loop {
+        let n = c.node();
+        let has = |kind: &str| {
+            let mut w = n.walk();
+            n.children(&mut w).any(|k| {
+                k.kind() == kind || (k.kind().starts_with("modifier") && text(k).contains(kind))
+            })
+        };
+        let inside = |kind: &str| {
+            std::iter::successors(n.parent(), |p| p.parent())
+                .take(3)
+                .any(|p| p.kind() == kind)
+        };
+        let name = match (lang, n.kind()) {
+            (Lang::Go, "method_elem") => n.child_by_field_name("name"),
+            (Lang::TypeScript | Lang::Tsx, "method_signature" | "abstract_method_signature") => {
+                n.child_by_field_name("name")
+            }
+            (Lang::Java, "method_declaration") if inside("interface_body") || has("abstract") => {
+                n.child_by_field_name("name")
+            }
+            (Lang::CSharp, "method_declaration")
+                if inside("interface_declaration") || has("abstract") || has("virtual") =>
+            {
+                n.child_by_field_name("name")
+            }
+            (Lang::Cpp, "field_declaration" | "function_definition" | "declaration")
+                if has("virtual") =>
+            {
+                // the declarator's innermost name: `virtual void f(int) const = 0;`
+                let mut d = n.child_by_field_name("declarator");
+                while let Some(x) =
+                    d.filter(|x| !x.kind().contains("identifier") && x.kind() != "destructor_name")
+                {
+                    d = x.child_by_field_name("declarator");
+                }
+                d
+            }
+            (Lang::Python, "decorated_definition")
+                if text(n).trim_start().starts_with("@abstractmethod")
+                    || text(n).contains("@abc.abstractmethod") =>
+            {
+                n.child_by_field_name("definition")
+                    .and_then(|d| d.child_by_field_name("name"))
+            }
+            _ => None,
+        };
+        if let Some(m) = name {
+            let m = text(m);
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        if c.goto_first_child() {
+            continue;
+        }
+        while !c.goto_next_sibling() {
+            if !c.goto_parent() {
+                break 'walk;
+            }
+        }
+    }
+    out
+}
+
 fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
     match lang {
         // fn in `impl Trait for Type { ... }`
@@ -744,12 +818,17 @@ fn is_implicit(lang: Lang, src: &[u8], node: Node) -> bool {
                     })
             }),
         Lang::Java => before(src, node, 60).contains("@Override"),
-        // `(function name() { ... })(...)`: called where it is written
+        // `(function name() { ... })(...)`: called where it is written; `(function name() { ... })` alone at the
+        // top of a file: the file's value, called by whoever evaluates it
         Lang::JavaScript | Lang::TypeScript | Lang::Tsx => node
             .parent()
             .filter(|p| p.kind() == "parenthesized_expression")
             .and_then(|p| p.parent())
-            .is_some_and(|c| c.kind() == "call_expression"),
+            .is_some_and(|c| {
+                c.kind() == "call_expression"
+                    || (c.kind() == "expression_statement"
+                        && c.parent().is_some_and(|f| f.kind() == "program"))
+            }),
         _ => false,
     }
 }
@@ -873,6 +952,11 @@ pub fn merge(mut readings: Vec<Parsed>) -> Parsed {
             if !seen.contains(&(r.name.clone(), r.line, r.kind.clone())) {
                 r.src = r.src.map(|i| index[i]);
                 base.refs.push(r);
+            }
+        }
+        for a in other.abstracts {
+            if !base.abstracts.contains(&a) {
+                base.abstracts.push(a);
             }
         }
         for u in other.uses {
@@ -1225,6 +1309,39 @@ mod tests {
         assert_eq!(calls, ["new", "b"]);
         assert!(p.syms.iter().find(|s| s.name == "t").unwrap().test);
         assert!(!p.syms.iter().find(|s| s.name == "a").unwrap().test);
+    }
+
+    #[test]
+    fn methods_others_implement() {
+        let names = |lang, src: &str| run(lang, src).abstracts;
+        assert_eq!(
+            names(
+                Lang::Java,
+                "interface Shape { double area(); }\nabstract class B { abstract void step(); void own() {} }\n"
+            ),
+            ["area", "step"]
+        );
+        assert_eq!(
+            names(
+                Lang::CSharp,
+                "interface IShape { double Area(); }\nclass B { public virtual void Step() {} void Own() {} }\n"
+            ),
+            ["Area", "Step"]
+        );
+        assert_eq!(
+            names(
+                Lang::Python,
+                "class B:\n    @abstractmethod\n    def step(self):\n        pass\n\n    def own(self):\n        pass\n"
+            ),
+            ["step"]
+        );
+        assert_eq!(
+            names(
+                Lang::Cpp,
+                "struct B {\n  virtual void f() const = 0;\n  virtual int g(int x) { return x; }\n  void h();\n};\n"
+            ),
+            ["f", "g"]
+        );
     }
 
     #[test]

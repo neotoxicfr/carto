@@ -540,3 +540,38 @@ fn packages_by_name_and_nearest_module() {
         "mods/fov/src/view.tsx:4  view  (import)\n"
     );
 }
+
+#[test]
+fn called_through_interfaces_runtimes_and_traces() {
+    let root = fixture("alive", "dead");
+    carto(&root, &["index"]);
+    let dead = carto(&root, &["dead"]);
+    // the dead ones still are
+    for name in ["  Unused  (", "  spare  (", "  idle  (", "  never_ran  ("] {
+        assert!(dead.contains(name), "{name} in {dead}");
+    }
+    // an interface's method, a pure virtual's override, what the runtime or the browser calls, what ran
+    for name in [
+        "Area",
+        "draw",
+        "constructor",
+        "render",
+        "step",
+        "wholeFile",
+        "seen_at_run",
+    ] {
+        assert!(!dead.contains(&format!("  {name}  (")), "{name} in {dead}");
+    }
+    let why = carto(&root, &["why", "Area"]);
+    assert!(
+        why.contains("an interface or a base class declares"),
+        "{why}"
+    );
+    let why = carto(&root, &["why", "seen_at_run"]);
+    assert!(why.contains("seen running"), "{why}");
+    let why = carto(&root, &["why", "never_ran"]);
+    assert!(
+        why.contains("no link") && !why.contains("run.lcov"),
+        "{why}"
+    );
+}

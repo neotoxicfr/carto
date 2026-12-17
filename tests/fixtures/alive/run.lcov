@@ -5,3 +5,7 @@ FN:3,never_ran
 FNDA:3,seen_at_run
 FNDA:0,never_ran
 end_of_record
+SF:warm.cpp
+FN:2,_ZN1W4warmEv
+FNDA:1,_ZN1W4warmEv
+end_of_record

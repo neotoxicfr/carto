@@ -533,11 +533,11 @@ fn packages_by_name_and_nearest_module() {
     // a module the runtime provides, found by its path; a path from an extended tsconfig
     assert_eq!(
         callers("runtime/ui/kit.tsx:Panel"),
-        "mods/fov/src/view.tsx:4  view  (import)\n"
+        "mods/fov/src/view.tsx:5  view  (import)\n"
     );
     assert_eq!(
         callers("mods/fov/src/panel.tsx:Panel"),
-        "mods/fov/src/view.tsx:4  view  (import)\n"
+        "mods/fov/src/view.tsx:5  view  (import)\n"
     );
 }
 
@@ -559,6 +559,7 @@ fn called_through_interfaces_runtimes_and_traces() {
         "step",
         "wholeFile",
         "seen_at_run",
+        "warm",
     ] {
         assert!(!dead.contains(&format!("  {name}  (")), "{name} in {dead}");
     }

@@ -732,24 +732,75 @@ fn traced(root: &Path, traces: &[String]) -> anyhow::Result<HashSet<String>> {
     let mut seen = HashSet::new();
     for t in traces {
         let path = root.join(t);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("trace {}: {e}", path.display()))?;
+        // a trace is often not committed with carto.conf: without it, nothing is known to have run
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("carto: trace {} left out: {e}", path.display());
+                continue;
+            }
+        };
         let lcov = text.lines().any(|l| l.starts_with("FNDA:"));
         for line in text.lines() {
             if lcov {
                 if let Some((n, name)) = line.strip_prefix("FNDA:").and_then(|r| r.split_once(','))
                     && n.trim().parse::<u64>().is_ok_and(|n| n > 0)
                 {
-                    // a mangled or qualified name ends with the function's own
-                    seen.extend(words(name).last().map(str::to_owned));
-                    seen.insert(name.trim().to_owned());
+                    seen.extend(function_name(name));
                 }
             } else {
-                seen.extend(words(line).map(str::to_owned));
+                for w in words(line) {
+                    seen.extend(function_name(w));
+                    seen.insert(w.to_owned());
+                }
             }
         }
     }
     Ok(seen)
+}
+
+/// The function a name in a trace stands for: `ns::Foo<int>::bar(int) const` is `bar`, a mangled C++ or Rust
+/// name (`_ZN3Foo3barEi`, `_ZN4core3fmt5write17h…E`) its last part, a plain name itself.
+fn function_name(name: &str) -> Option<String> {
+    let name = name.trim();
+    if let Some(rest) = name.strip_prefix("_Z") {
+        // <length><part>… after an optional `N`, the Rust hash (`h` and 16 hex digits) set aside
+        let rest = rest.strip_prefix('N').unwrap_or(rest);
+        let b = rest.as_bytes();
+        let mut i = 0;
+        let mut last = None;
+        while i < b.len() && b[i].is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len: usize = rest[start..i].parse().ok()?;
+            let part = rest.get(i..i + len)?;
+            i += len;
+            let hash = part.len() == 17
+                && part.starts_with('h')
+                && part[1..].bytes().all(|c| c.is_ascii_hexdigit());
+            if !hash {
+                last = Some(part.to_owned());
+            }
+        }
+        return last;
+    }
+    let mut head = name.split('(').next().unwrap_or(name).to_owned();
+    // template arguments out, nested ones included
+    while let Some(open) = head.rfind('<') {
+        match head[open..].find('>') {
+            Some(close) => head.replace_range(open..open + close + 1, ""),
+            None => break,
+        }
+    }
+    let last = head
+        .rsplit([':', '.', ' ', '*', '&'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    (!last.is_empty() && last.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+        .then(|| last.to_owned())
 }
 
 /// Methods a browser, React or the language itself calls on an object: `connectedCallback`, `render`,
@@ -1187,4 +1238,24 @@ fn exact_dupes(db: &Connection) -> anyhow::Result<Vec<Vec<Hit>>> {
         }
     }
     Ok(groups.into_iter().map(|(_, v)| v).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_in_traces() {
+        let f = |s: &str| super::function_name(s);
+        assert_eq!(
+            f("ns::Foo<std::vector<int>>::bar(int) const").as_deref(),
+            Some("bar")
+        );
+        assert_eq!(f("_ZN3Foo3barEi").as_deref(), Some("bar"));
+        assert_eq!(
+            f("_ZN4core3fmt5write17h0123456789abcdefE").as_deref(),
+            Some("write")
+        );
+        assert_eq!(f("_Z4tickv").as_deref(), Some("tick"));
+        assert_eq!(f("seen_at_run").as_deref(), Some("seen_at_run"));
+        assert_eq!(f("<lambda>").as_deref(), None);
+    }
 }

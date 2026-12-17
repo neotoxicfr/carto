@@ -468,10 +468,11 @@ impl Modules {
         if declared || module.starts_with("node:") || NODE.contains(&package.as_str()) {
             return Some(Vec::new());
         }
-        // a module the runtime or the bundler provides: the one file of the repository its path ends with
+        // a module the runtime or the bundler provides: the one file of the repository its path ends with, by
+        // two parts at least (`ui/kit`; `sites` alone could be any file of that name)
         let rest = module[package.len()..].trim_start_matches('/');
         match self.js_tail.get(rest).map(Vec::as_slice) {
-            Some([one]) if !rest.is_empty() => Some(vec![*one]),
+            Some([one]) if rest.contains('/') => Some(vec![*one]),
             _ => None,
         }
     }

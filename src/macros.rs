@@ -264,6 +264,400 @@ pub fn variants(src: &[u8]) -> Option<[Vec<u8>; 2]> {
     Some([make(false), make(true)])
 }
 
+/// The repository's C/C++ macros with parameters, defined once (or always alike): expanded before reading, as
+/// the compiler would, so that the calls and definitions they hold are seen (`CALL(int (*)(void), f)(x)`,
+/// `DEFINE_OP(add)`). An expansion stays on its call's first line; the call's line breaks follow it, so the
+/// lines after it keep their numbers.
+#[derive(Default)]
+pub struct Expander {
+    defs: HashMap<String, Macro>,
+    /// Changes when a macro changes, so that C and C++ files are read again.
+    pub fingerprint: String,
+}
+
+struct Macro {
+    params: Vec<String>,
+    variadic: bool,
+    body: String,
+}
+
+impl Expander {
+    pub fn new<'a>(defines: impl Iterator<Item = &'a [u8]>, conf: &[String]) -> Expander {
+        let mut seen: HashMap<String, Option<(Vec<String>, bool, String)>> = HashMap::new();
+        for src in defines {
+            for (name, params, variadic, body) in function_defines(src) {
+                let def = Some((params, variadic, body));
+                match seen.get(&name) {
+                    None => {
+                        seen.insert(name, def);
+                    }
+                    // defined twice, otherwise: which one applies is the preprocessor's to tell
+                    Some(old) if *old != def => {
+                        seen.insert(name, None);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let defs: HashMap<String, Macro> = seen
+            .into_iter()
+            .filter(|(n, _)| !conf.contains(n))
+            .filter_map(|(n, d)| {
+                let (params, variadic, body) = d?;
+                (body.len() <= 4000).then_some((
+                    n,
+                    Macro {
+                        params,
+                        variadic,
+                        body,
+                    },
+                ))
+            })
+            .collect();
+        let mut list: Vec<String> = defs
+            .iter()
+            .map(|(n, m)| {
+                format!(
+                    "{n}({}{})={}",
+                    m.params.join(","),
+                    if m.variadic { "..." } else { "" },
+                    m.body
+                )
+            })
+            .collect();
+        list.sort();
+        let fingerprint = blake3::hash(list.join("\n").as_bytes())
+            .to_hex()
+            .to_string();
+        Expander { defs, fingerprint }
+    }
+
+    /// `src` with the macros expanded, or `None` when it uses none.
+    pub fn apply(&self, src: &[u8]) -> Option<Vec<u8>> {
+        // the file's own macros first: a name defined in several files means each file's own
+        let mut local: HashMap<String, Option<Macro>> = HashMap::new();
+        for (n, params, variadic, body) in function_defines(src) {
+            let m = Macro {
+                params,
+                variadic,
+                body,
+            };
+            match local.get(&n) {
+                None => {
+                    local.insert(n, Some(m));
+                }
+                Some(Some(o))
+                    if o.params == m.params && o.variadic == m.variadic && o.body == m.body => {}
+                Some(_) => {
+                    local.insert(n, None);
+                }
+            }
+        }
+        let local: HashMap<String, Macro> = local
+            .into_iter()
+            .filter_map(|(n, m)| Some((n, m?)))
+            .collect();
+        if self.defs.is_empty() && local.is_empty() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(src);
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        let b = text.as_bytes();
+        let mut i = 0;
+        let mut directive = false;
+        let mut line_start = true;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\n' {
+                directive = directive && i > 0 && b[i - 1] == b'\\';
+                line_start = true;
+                out.push('\n');
+                i += 1;
+                continue;
+            }
+            if line_start && !c.is_ascii_whitespace() {
+                line_start = false;
+                directive = c == b'#';
+            }
+            // comments and literals as they are
+            let skip = if directive {
+                None
+            } else if text[i..].starts_with("//") {
+                Some(text[i..].find('\n').map_or(b.len(), |e| i + e))
+            } else if text[i..].starts_with("/*") {
+                Some(text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2))
+            } else if c == b'"' || c == b'\'' {
+                Some(literal_end(b, i))
+            } else {
+                None
+            };
+            if let Some(end) = skip {
+                out.push_str(&text[i..end]);
+                i = end;
+                continue;
+            }
+            if directive || !(c.is_ascii_alphabetic() || c == b'_') || (i > 0 && is_word(b[i - 1]))
+            {
+                let ch = text[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            let start = i;
+            while i < b.len() && is_word(b[i]) {
+                i += 1;
+            }
+            let name = &text[start..i];
+            match self.call(&local, &text, start, name, &mut Vec::new(), 0) {
+                Some((expansion, end)) => {
+                    let breaks = text[start..end].matches('\n').count();
+                    out.push_str(&expansion);
+                    out.extend(std::iter::repeat_n('\n', breaks));
+                    changed = true;
+                    // the call's last line: what follows `)` stays on its line
+                    line_start = false;
+                    i = end;
+                }
+                None => out.push_str(name),
+            }
+        }
+        changed.then(|| out.into_bytes())
+    }
+
+    /// The expansion of the call to `name` at `start` in `text` (one line), and where the call ends.
+    fn call(
+        &self,
+        local: &HashMap<String, Macro>,
+        text: &str,
+        start: usize,
+        name: &str,
+        active: &mut Vec<String>,
+        depth: u32,
+    ) -> Option<(String, usize)> {
+        let m = local.get(name).or_else(|| self.defs.get(name))?;
+        if depth > 4 || active.iter().any(|a| a == name) {
+            return None;
+        }
+        let b = text.as_bytes();
+        let mut j = start + name.len();
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'(') {
+            return None;
+        }
+        // the arguments, split at commas outside brackets and literals
+        let mut args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut level = 0;
+        let mut k = j + 1;
+        loop {
+            let c = *b.get(k)?;
+            match c {
+                b'"' | b'\'' => {
+                    let e = literal_end(b, k);
+                    cur.push_str(&text[k..e]);
+                    k = e;
+                    continue;
+                }
+                b'(' | b'[' | b'{' => level += 1,
+                b')' | b']' | b'}' if level > 0 => level -= 1,
+                b')' => {
+                    args.push(cur.trim().to_owned());
+                    k += 1;
+                    break;
+                }
+                b',' if level == 0 => {
+                    args.push(cur.trim().to_owned());
+                    cur.clear();
+                    k += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let ch = text[k..].chars().next()?;
+            cur.push(if ch == '\n' { ' ' } else { ch });
+            k += ch.len_utf8();
+        }
+        if args.len() == 1 && args[0].is_empty() && m.params.is_empty() {
+            args.clear();
+        }
+        if args.len() < m.params.len() || (args.len() > m.params.len() && !m.variadic) {
+            return None;
+        }
+        let rest = args.split_off(m.params.len()).join(", ");
+        let value = |w: &str| -> Option<String> {
+            if w == "__VA_ARGS__" && m.variadic {
+                return Some(rest.clone());
+            }
+            m.params
+                .iter()
+                .position(|p| p == w)
+                .map(|i| args[i].clone())
+        };
+        // substitute: `#p` makes a string, `a ## b` pastes
+        let body = m.body.as_bytes();
+        let mut s = String::new();
+        let mut p = 0;
+        while p < body.len() {
+            let c = body[p];
+            if c == b'"' || c == b'\'' {
+                let e = literal_end(body, p);
+                s.push_str(&m.body[p..e]);
+                p = e;
+            } else if m.body[p..].starts_with("##") {
+                while s.ends_with(' ') {
+                    s.pop();
+                }
+                p += 2;
+                while p < body.len() && body[p] == b' ' {
+                    p += 1;
+                }
+            } else if c == b'#' {
+                let mut q = p + 1;
+                while q < body.len() && body[q] == b' ' {
+                    q += 1;
+                }
+                let e = (q..body.len())
+                    .find(|&x| !is_word(body[x]))
+                    .unwrap_or(body.len());
+                match value(&m.body[q..e]) {
+                    Some(v) => s.push_str(&format!("{:?}", v)),
+                    None => s.push('#'),
+                }
+                p = if e > q { e } else { p + 1 };
+            } else if c.is_ascii_alphabetic() || c == b'_' {
+                let e = (p..body.len())
+                    .find(|&x| !is_word(body[x]))
+                    .unwrap_or(body.len());
+                let w = &m.body[p..e];
+                s.push_str(&value(w).unwrap_or_else(|| w.to_owned()));
+                p = e;
+            } else {
+                let ch = m.body[p..].chars().next().unwrap_or(' ');
+                s.push(ch);
+                p += ch.len_utf8();
+            }
+        }
+        // macros inside the expansion
+        active.push(name.to_owned());
+        let sb = s.as_bytes();
+        let mut out = String::new();
+        let mut q = 0;
+        while q < sb.len() {
+            let c = sb[q];
+            if c == b'"' || c == b'\'' {
+                let e = literal_end(sb, q);
+                out.push_str(&s[q..e]);
+                q = e;
+            } else if (c.is_ascii_alphabetic() || c == b'_') && (q == 0 || !is_word(sb[q - 1])) {
+                let e = (q..sb.len()).find(|&x| !is_word(sb[x])).unwrap_or(sb.len());
+                match self.call(local, &s, q, &s[q..e], active, depth + 1) {
+                    Some((x, end)) => {
+                        out.push_str(&x);
+                        q = end;
+                    }
+                    None => {
+                        out.push_str(&s[q..e]);
+                        q = e;
+                    }
+                }
+            } else {
+                let ch = s[q..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                q += ch.len_utf8();
+            }
+        }
+        active.pop();
+        Some((out, k))
+    }
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// Where the string or character literal opening at `i` ends.
+fn literal_end(b: &[u8], i: usize) -> usize {
+    let q = b[i];
+    let mut j = i + 1;
+    while j < b.len() && b[j] != q && b[j] != b'\n' {
+        j += if b[j] == b'\\' { 2 } else { 1 };
+    }
+    (j + 1).min(b.len())
+}
+
+/// Each `#define NAME(params) body` of a file, continuation lines joined: (name, params, variadic, body).
+fn function_defines(src: &[u8]) -> Vec<(String, Vec<String>, bool, String)> {
+    let text = String::from_utf8_lossy(src);
+    let mut out = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.trim_start().strip_prefix('#') else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("define") else {
+            continue;
+        };
+        let mut full = rest.to_owned();
+        while full.ends_with('\\') {
+            full.pop();
+            full.push(' ');
+            match lines.next() {
+                Some(l) => full.push_str(l),
+                None => break,
+            }
+        }
+        if !full.starts_with([' ', '\t']) {
+            continue;
+        }
+        let full = full.trim_start();
+        let end = full
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(full.len());
+        let (name, rest) = full.split_at(end);
+        let Some(rest) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let Some(close) = rest.find(')') else {
+            continue;
+        };
+        let mut params: Vec<String> = rest[..close]
+            .split(',')
+            .map(|p| p.trim().to_owned())
+            .collect();
+        if params.len() == 1 && params[0].is_empty() {
+            params.clear();
+        }
+        let variadic = params.last().is_some_and(|p| p == "...");
+        if variadic {
+            params.pop();
+        }
+        // a body cut of its comments, on one line
+        let mut body = rest[close + 1..].to_owned();
+        while let Some(a) = body.find("/*") {
+            match body[a..].find("*/") {
+                Some(e) => body.replace_range(a..a + e + 2, " "),
+                None => body.truncate(a),
+            }
+        }
+        if let Some(a) = body.find("//") {
+            body.truncate(a);
+        }
+        if name.is_empty() || params.iter().any(|p| p.is_empty() || p.contains(' ')) {
+            continue;
+        }
+        out.push((
+            name.to_owned(),
+            params,
+            variadic,
+            body.split_whitespace().collect::<Vec<_>>().join(" "),
+        ));
+    }
+    out
+}
+
 /// An all-capitals name of three characters or more: the macro convention, so that `inline` or `assert` stay.
 fn is_macro_name(n: &str) -> bool {
     n.len() >= 3
@@ -375,6 +769,22 @@ fn attribute_body(body: &str) -> Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macros_expand_in_place() {
+        let defs: &[u8] = b"#define LOG(fmt, ...) log_at(__LINE__, fmt, __VA_ARGS__)\n#define SELF(x) SELF(x + 1)\n#define TWICE(x) LOG(\"%d\", x); LOG(\"%d\", x)\n";
+        let e = Expander::new([defs].into_iter(), &[]);
+        let out = |s: &str| String::from_utf8(e.apply(s.as_bytes()).unwrap()).unwrap();
+        assert_eq!(out("LOG(\"a\", 1, 2);"), "log_at(__LINE__, \"a\", 1, 2);");
+        // a macro naming itself stops there; strings and comments stay as they are
+        assert_eq!(out("SELF(1); // LOG(x)"), "SELF(1 + 1); // LOG(x)");
+        // a call over two lines keeps its line count
+        assert_eq!(
+            out("TWICE(\n 3);\nnext();"),
+            "log_at(__LINE__, \"%d\", 3); log_at(__LINE__, \"%d\", 3)\n;\nnext();"
+        );
+        assert!(e.apply(b"plain(1);").is_none());
+    }
 
     #[test]
     fn conditional_halves_read_apart() {

@@ -243,6 +243,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
         .filter_map(|(path, _)| std::fs::read(root.join(path)).ok())
         .collect();
     let blank = crate::macros::Blank::new(defines.iter().map(Vec::as_slice), macros);
+    let expand = crate::macros::Expander::new(defines.iter().map(Vec::as_slice), macros);
     drop(defines);
     let jobs: Vec<Job> = files
         .par_iter()
@@ -252,6 +253,7 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
             h.update(&src);
             if c_like(lang) {
                 h.update(blank.fingerprint.as_bytes());
+                h.update(expand.fingerprint.as_bytes());
             }
             let hash = h.finalize().to_hex().to_string();
             (known.get(path) != Some(&hash)).then(|| Job {
@@ -277,6 +279,16 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
                     let src = blanked.as_deref().unwrap_or(&job.src);
                     let q = &queries[&job.lang];
                     let whole = scan::parse(job.lang, src, parser, q).unwrap_or_default();
+                    // the repository's macros expanded, when that reads at least as well
+                    let expanded = c_like(&job.lang).then(|| expand.apply(src)).flatten();
+                    let (src, whole) = match expanded {
+                        Some(e) => match scan::parse(job.lang, &e, parser, q) {
+                            Ok(p) if p.errors <= whole.errors => (std::borrow::Cow::Owned(e), p),
+                            _ => (std::borrow::Cow::Borrowed(src), whole),
+                        },
+                        None => (std::borrow::Cow::Borrowed(src), whole),
+                    };
+                    let src: &[u8] = &src;
                     // C/C++ misread because of `#if`/`#else` halves: read each half apart, keep what they hold
                     match c_like(&job.lang)
                         .then_some(())

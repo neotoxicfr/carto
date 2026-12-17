@@ -462,3 +462,37 @@ fn ifdef_halves_are_read_apart() {
     let dead = carto(&root, &["dead"]);
     assert!(!dead.contains("wmain"), "{dead}");
 }
+
+#[test]
+fn c_macros_are_expanded() {
+    let root = fixture("expand", "macros");
+    carto(&root, &["index"]);
+    let report = carto(&root, &["report"]);
+    assert!(
+        !report.contains("ops.c ("),
+        "ops.c read without errors: {report}"
+    );
+    // the calls and definitions the macros hold, at the lines of their use
+    assert_eq!(
+        carto(&root, &["callers", "check_ready"]),
+        "ops.c:11  run  (file)\n"
+    );
+    assert_eq!(
+        carto(&root, &["callers", "helper_add"]),
+        "ops.c:8  op_add  (file)\n"
+    );
+    assert_eq!(
+        carto(&root, &["callers", "op_add"]),
+        "ops.c:11  run  (file)\n"
+    );
+    // a call over two lines: the lines after it keep their numbers
+    assert_eq!(
+        carto(&root, &["callers", "run"]),
+        "ops.c:18  last  (file)\n"
+    );
+    // `CALL` means something else in alt.c: each file its own
+    assert_eq!(
+        carto(&root, &["callers", "alt_call"]),
+        "alt.c:3  alt  (file)\n"
+    );
+}

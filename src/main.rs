@@ -376,9 +376,13 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::Dead { min } => {
-            let hits = query::dead(&db::open_existing(&root)?, &root, &cfg, min)?;
+            let db = db::open_existing(&root)?;
+            let hits = query::dead(&db, &root, &cfg, min)?;
+            let branches = query::branches(&db)?;
             if cli.json {
-                print_json(&hits_json(&hits));
+                print_json(
+                    &serde_json::json!({"leads": hits_json(&hits), "branches": hits_json(&branches)}),
+                );
                 return Ok(());
             }
             println!(
@@ -386,6 +390,11 @@ fn main() -> anyhow::Result<()> {
                 hits.len()
             );
             print_hits(&hits);
+            println!(
+                "\n{} dead branches (code that cannot run: `if (0)`, `#if 0`, after a `return`)",
+                branches.len()
+            );
+            print_hits(&branches);
         }
         Cmd::Map {
             focus,

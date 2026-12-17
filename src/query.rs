@@ -435,6 +435,30 @@ pub fn changed_since(db: &Connection, root: &Path, rev: &str) -> anyhow::Result<
     Ok(ids)
 }
 
+/// Code that cannot run (`if (0)`, after a `return`...) in production files, with the definition around it.
+pub fn branches(db: &Connection) -> anyhow::Result<Vec<Hit>> {
+    let mut q = db.prepare(
+        "select f.path, b.line, b.end_line, b.why, \
+         (select s.name from symbols s where s.file = b.file and s.line <= b.line and s.end_line >= b.end_line \
+          order by s.end_line - s.line limit 1) \
+         from branches b join files f on f.id = b.file where not f.test order by f.path, b.line",
+    )?;
+    let hits = q
+        .query_map([], |r| {
+            let (line, end): (i64, i64) = (r.get(1)?, r.get(2)?);
+            let why: String = r.get(3)?;
+            let n = end - line + 1;
+            Ok(Hit {
+                path: r.get(0)?,
+                line,
+                name: r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "-".into()),
+                conf: format!("{why}, {n} line{}", if n > 1 { "s" } else { "" }),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(hits)
+}
+
 /// Per file: how many of `syms` it holds, most first.
 pub fn by_file(db: &Connection, syms: &HashMap<i64, u32>) -> anyhow::Result<Vec<(String, usize)>> {
     let mut q =

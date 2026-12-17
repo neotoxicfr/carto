@@ -58,6 +58,107 @@ pub struct Parsed {
     pub imports: Vec<String>,
     /// Python, JS/TS, Go: what it imports.
     pub uses: Vec<Use>,
+    /// Code that cannot run: (first line, last line, why).
+    pub branches: Vec<(u32, u32, String)>,
+}
+
+/// Code that cannot run, read from the syntax alone: the body of `if (0)`, `if false`, `#if 0`, and statements
+/// after a `return`, `break`, `continue`, `throw` or `raise` in the same block (a label or a lone `break` after it
+/// aside: `goto` targets and the `case` idiom).
+fn dead_branches(src: &[u8], root: Node) -> Vec<(u32, u32, String)> {
+    let text = |n: Node| String::from_utf8_lossy(&src[n.byte_range()]).into_owned();
+    let lines = |a: Node, b: Node| {
+        (
+            a.start_position().row as u32 + 1,
+            b.end_position().row as u32 + 1,
+        )
+    };
+    let stops = |n: Node| -> bool {
+        match n.kind() {
+            "return_statement" | "break_statement" | "continue_statement" | "throw_statement"
+            | "raise_statement" => true,
+            // Rust: `return x;` is an expression statement
+            "expression_statement" => n.named_child(0).is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    "return_expression" | "break_expression" | "continue_expression"
+                )
+            }),
+            _ => false,
+        }
+    };
+    let mut out = Vec::new();
+    let mut c = root.walk();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        match n.kind() {
+            "if_statement" | "if_expression" => {
+                let cond = n.child_by_field_name("condition").map(|c| {
+                    text(c)
+                        .trim_matches(|ch: char| ch == '(' || ch == ')' || ch.is_whitespace())
+                        .to_owned()
+                });
+                let body = n
+                    .child_by_field_name("consequence")
+                    .or_else(|| n.child_by_field_name("body"));
+                if let (Some(cond), Some(body)) = (cond, body)
+                    && matches!(cond.as_str(), "0" | "false" | "False")
+                {
+                    let (a, b) = lines(body, body);
+                    out.push((a, b, format!("if {cond}")));
+                }
+            }
+            "preproc_if" => {
+                let cond = n.child_by_field_name("condition").map(text);
+                if cond.as_deref().map(str::trim) == Some("0") {
+                    let (a, b) = lines(n, n);
+                    out.push((a, b, "#if 0".into()));
+                }
+            }
+            _ => {}
+        }
+        let real: Vec<Node> = kids
+            .iter()
+            .copied()
+            .filter(|k| !k.kind().contains("comment"))
+            .collect();
+        // only in a list of statements read without error (not `if (c) return; else ...`)
+        let block = matches!(
+            n.kind(),
+            "compound_statement"
+                | "block"
+                | "statement_block"
+                | "statement_list"
+                | "switch_case"
+                | "case_statement"
+        ) && !n.has_error();
+        if let Some(i) = real.iter().position(|k| stops(*k)).filter(|_| block) {
+            // up to the next label or `case`: reachable again from there
+            let reachable = |k: &Node| {
+                matches!(
+                    k.kind(),
+                    // Rust: `#[cfg(..)] return a; #[cfg(..)] return b;`
+                    "labeled_statement" | "case_statement" | "default_statement" | "attribute_item"
+                ) || k.kind().starts_with("preproc")
+            };
+            let rest = &real[i + 1..];
+            let rest = &rest[..rest.iter().position(reachable).unwrap_or(rest.len())];
+            let skip = rest.first().is_none_or(|k| k.kind() == "break_statement");
+            if !skip {
+                let (a, b) = lines(rest[0], *rest.last().unwrap());
+                let after = text(real[i]);
+                let word = after
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .next()
+                    .unwrap_or("return");
+                out.push((a, b, format!("after {word}")));
+            }
+        }
+        stack.extend(kids);
+    }
+    out.sort();
+    out
 }
 
 /// An import: `alias` names `name` of `module` (`None`: the module itself), the module as written (`..pkg.m`,
@@ -445,6 +546,7 @@ pub fn parse(lang: Lang, src: &[u8], parser: &mut Parser, query: &Query) -> anyh
     string_names(src, root, &mut out.refs);
     attach(&mut out);
     mark_rust_tests(lang, src, &mut out);
+    out.branches = dead_branches(src, root);
     if lang == Lang::Rust {
         out.imports = rust_imports(src);
     }

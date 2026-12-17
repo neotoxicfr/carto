@@ -380,3 +380,25 @@ fn imports_lead_to_their_module() {
         "fmt.Println is the standard library's"
     );
 }
+
+#[test]
+fn dead_branches_are_listed() {
+    let root = fixture("branches", "dead");
+    carto(&root, &["index"]);
+    let out = carto(&root, &["dead"]);
+    let branches = out.split("dead branches").nth(1).unwrap_or("");
+    assert_eq!(
+        branches.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "flow.c:4  flow  (if 0, 3 lines)",
+            "flow.c:7  flow  (#if 0, 3 lines)",
+            "flow.c:18  flow  (after return, 2 lines)",
+            "pick.rs:2  pick  (if false, 3 lines)",
+            "pick.rs:6  pick  (after return, 2 lines)",
+            "stop.py:4  stop  (after raise, 1 line)",
+        ],
+        "{out}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&carto(&root, &["dead", "--json"])).unwrap();
+    assert_eq!(j["branches"].as_array().unwrap().len(), 6);
+}

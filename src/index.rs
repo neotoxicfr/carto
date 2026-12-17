@@ -341,6 +341,12 @@ pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result
             for u in &p.uses {
                 ins.execute(params![file, u.alias, u.name, u.module])?;
             }
+            let mut ins = tx.prepare_cached(
+                "insert into branches(file, line, end_line, why) values (?1,?2,?3,?4)",
+            )?;
+            for (a, b, why) in &p.branches {
+                ins.execute(params![file, a, b, why])?;
+            }
         }
     }
     tx.execute(

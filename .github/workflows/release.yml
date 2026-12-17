@@ -1,7 +1,7 @@
-# Release : le push d'un tag vX.Y.Z construit l'exécutable sur trois runners natifs (Linux amd64 et arm64,
-# Windows x64) et crée la release GitHub avec les archives et SHA256SUMS. Exécutables statiques (musl sous
-# Linux, CRT statique sous Windows) : ils tournent sur toute version de la glibc et sans runtime à installer.
-# Corps vide : les notes, écrites à la main, s'ajoutent ensuite avec `gh release edit`.
+# Release: pushing a vX.Y.Z tag builds the executable on three native runners (Linux amd64 and arm64, Windows
+# x64) and creates the GitHub release with the archives and SHA256SUMS. Static executables (musl on Linux,
+# static CRT on Windows): they run on any glibc version and need no runtime installed.
+# Empty body: the notes, written by hand, are added afterwards with `gh release edit`.
 name: Release
 on:
   push:
@@ -31,7 +31,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          # le code C embarqué (SQLite, grammaires) se compile avec musl-gcc ; CRT statique pour Windows
+          # the bundled C code (SQLite, grammars) is compiled with musl-gcc; static CRT on Windows
           export "CC_${TARGET//-/_}=musl-gcc" RUSTFLAGS="-C target-feature=+crt-static"
           [[ "$TARGET" == *windows* ]] && unset "CC_${TARGET//-/_}"
           cargo build --release --locked --target "$TARGET"
@@ -70,7 +70,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist && sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
-          # Préversion (vX.Y.Z-rc.N) : marquée comme telle, jamais « Latest ».
+          # Pre-release (vX.Y.Z-rc.N): marked as such, never "Latest".
           pre=(); if [[ "$GITHUB_REF_NAME" == *-* ]]; then pre=(--prerelease --latest=false); fi
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "" --verify-tag "${pre[@]}" \
             ./*.tar.gz ./*.zip SHA256SUMS

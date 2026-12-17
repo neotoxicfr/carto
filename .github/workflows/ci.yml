@@ -1,5 +1,5 @@
-# CI publique : la même chose que scripts/ci.sh en local (format, clippy, tests, dépendances), puis les tests
-# sous Windows (chemins, fins de ligne).
+# Public CI: the same as scripts/ci.sh locally (format, clippy, tests, dependencies), then the tests on
+# Windows (paths, line endings).
 name: CI
 on:
   push:

@@ -1,10 +1,10 @@
-# Code de conduite
+# Code of conduct
 
-Ce projet suit le [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
+This project follows the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
 
-En bref : sois respectueux et bienveillant, critique le code et jamais les personnes, accepte les retours
-constructifs. Le harcèlement, les insultes et les attaques personnelles ne sont pas tolérés.
+In short: be respectful and kind, criticise code and never people, accept constructive feedback. Harassment,
+insults and personal attacks are not tolerated.
 
-Pour signaler un comportement inacceptable, ouvre un
-[signalement privé](https://github.com/neotoxicfr/carto/security/advisories/new) en précisant qu'il s'agit du code
-de conduite. Chaque signalement est lu et traité avec discrétion.
+To report unacceptable behaviour, open a
+[private report](https://github.com/neotoxicfr/carto/security/advisories/new) saying it is about the code of
+conduct. Every report is read and handled discreetly.

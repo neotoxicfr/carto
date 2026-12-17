@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Vérifications à lancer avant chaque push ; la CI GitHub (.github/workflows/ci.yml) lance ce même script.
+# Checks to run before every push; the GitHub CI (.github/workflows/ci.yml) runs this same script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -11,9 +11,9 @@ step "clippy"
 cargo clippy --all-targets --locked -- -D warnings
 step "tests"
 cargo nextest run --locked
-# pas de `cargo test --doc` : un exécutable seul, sans bibliothèque, n'a pas de doctests
-step "dépendances : failles connues, licences, doublons, provenance (deny.toml)"
+# no `cargo test --doc`: a binary-only crate has no doctests
+step "dependencies: known vulnerabilities, licenses, duplicates, sources (deny.toml)"
 cargo deny --locked check --hide-inclusion-graph
-step "dépendances déclarées mais inutilisées"
+step "dependencies declared but unused"
 cargo machete
-printf '\nCI locale OK\n'
+printf '\nlocal CI OK\n'

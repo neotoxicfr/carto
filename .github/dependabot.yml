@@ -1,5 +1,5 @@
-# Dependabot propose les montées sur dev (qui reçoit tout), vérifiées par la CI GitHub.
-# Aucun délai (cooldown) : exclude "*" y soustrait toutes les dépendances. Changelog lu avant chaque fusion.
+# Dependabot proposes updates on dev (which receives everything), checked by the GitHub CI.
+# No cooldown: exclude "*" takes every dependency out of it. Changelogs are read before each merge.
 version: 2
 updates:
   - package-ecosystem: cargo

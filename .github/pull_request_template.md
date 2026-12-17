@@ -1,13 +1,13 @@
-## Quoi et pourquoi
+## What and why
 
-<!-- Le scénario qui motive le changement ; l'issue liée (« Closes #… »). -->
+<!-- The scenario behind the change; the linked issue ("Closes #..."). -->
 
-## Comment c'est vérifié
+## How it was checked
 
-<!-- Tests ajoutés ; sur quel dépôt réel, avec quels chiffres (liens, pistes de dead) avant/après. -->
+<!-- Tests added; on which real repository, with which numbers (links, dead leads, copies) before and after. -->
 
-## Liste de contrôle
+## Checklist
 
-- [ ] `./scripts/ci.sh` passe
-- [ ] un test épingle tout changement de lecture ou de résolution des liens
-- [ ] aucune donnée privée (code, chemin, nom de machine) dans le diff
+- [ ] `./scripts/ci.sh` passes
+- [ ] a test pins any change to reading or to link resolution
+- [ ] no private data (code, path, machine name) in the diff

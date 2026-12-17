@@ -2,89 +2,93 @@
 
 # carto
 
-**La carte d'un dépôt de code, pour toi et pour tes agents IA** : qui appelle quoi, ce qu'un changement peut
-toucher, les grands blocs, le code mort probable, une carte texte à la taille d'un prompt. Hors ligne, sans IA.
+**A map of a code repository, for you and your AI agents**: who calls what, what a change can touch, the big
+blocks, probable dead code, copies, and a text map sized for a prompt. Offline, no AI involved.
 
 ![Rust](https://img.shields.io/badge/Rust-2024-orange?logo=rust)
-![Langages](https://img.shields.io/badge/lit-C%20%7C%20C%2B%2B%20%7C%20Rust%20%7C%20Go%20%7C%20Python%20%7C%20JS%2FTS%20%7C%20Java%20%7C%20C%23%20%7C%20Bash-555)
-![Plateformes](https://img.shields.io/badge/binaires-Windows%20%7C%20Linux%20amd64%20%7C%20arm64-2496ED)
-![Licence](https://img.shields.io/badge/licence-MIT-blue)
+![Languages](https://img.shields.io/badge/reads-C%20%7C%20C%2B%2B%20%7C%20Rust%20%7C%20Go%20%7C%20Python%20%7C%20JS%2FTS%20%7C%20Java%20%7C%20C%23%20%7C%20Bash-555)
+![Platforms](https://img.shields.io/badge/binaries-Windows%20%7C%20Linux%20amd64%20%7C%20arm64-2496ED)
+![License](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
 
-carto lit un dépôt avec les grammaires [tree-sitter](https://tree-sitter.github.io/), range ses définitions et
-leurs liens dans une base SQLite (`.carto/graph.db`), puis répond à des questions. Un seul exécutable, aucun
-service, aucun appel réseau, aucun modèle de langage : c'est rapide et ça ne coûte rien. Sur un dépôt de
-1,2 million de lignes en neuf langages, la lecture complète prend 4 s, la mise à jour après un fichier modifié
-moins de 2 s.
+carto reads a repository with [tree-sitter](https://tree-sitter.github.io/) grammars, stores its definitions and
+the links between them in a SQLite database (`.carto/graph.db`), then answers questions. One executable, no
+service, no network call, no language model: it is fast and costs nothing to run. On a 1.2-million-line
+repository in nine languages, a full read takes 5 s and an update after one changed file under 2 s.
 
-Il reprend ce que font de mieux [code-review-graph](https://github.com/tirth8205/code-review-graph) (graphe des
-appels, impact d'un changement) et [Graphify](https://github.com/Graphify-Labs/graphify) (blocs et carte visuelle),
-en corrigeant ce qui les rend bruyants sur un gros dépôt multi-langage.
+It builds on what [code-review-graph](https://github.com/tirth8205/code-review-graph) (call graph, change
+impact) and [Graphify](https://github.com/Graphify-Labs/graphify) (blocks, visual map) do best, and fixes what
+makes them noisy on a large multi-language repository.
 
-## Démarrer
+## Getting started
 
-Télécharge l'exécutable de ta plateforme dans les [releases](https://github.com/neotoxicfr/carto/releases), ou :
-
-```sh
-cargo install --git https://github.com/neotoxicfr/carto --tag v0.1.0
-```
-
-Puis, à la racine d'un dépôt :
+Download the executable for your platform from the [releases](https://github.com/neotoxicfr/carto/releases), or:
 
 ```sh
-carto index --exclude third_party/     # lit le dépôt (ne relit ensuite que ce qui a changé)
-carto map --budget 60                  # carte texte pour un prompt (60 Ko au plus)
-carto callers ma_fonction              # qui l'appelle
-carto impact src/parser.rs --depth 3   # ce qu'un changement de ce fichier peut toucher
-carto report > carte.md                # le dépôt en une page
-carto html                             # .carto/map.html, la carte visuelle
+cargo install --git https://github.com/neotoxicfr/carto --tag v0.2.0
 ```
 
-## Les commandes
+Then, at the root of a repository:
 
-| Commande | Ce qu'elle donne |
+```sh
+carto index --exclude third_party/     # reads the repository (afterwards, only what changed)
+carto map --budget 60                  # text map for a prompt (60 KB at most)
+carto callers my_function              # who calls it
+carto impact src/parser.rs --depth 3   # what a change to this file can touch
+carto report > map.md                  # the repository on one page
+carto html                             # .carto/map.html, the visual map
+```
+
+## Commands
+
+| Command | What it gives |
 |---|---|
-| `index` | Lit le dépôt (`.gitignore` respecté, `--exclude` en plus) ; fichiers générés et minifiés listés, pas lus. |
-| `callers`, `callees` | Appels entrants ou sortants d'un nom, de `chemin:nom` ou d'un fichier, avec la confiance du lien. |
-| `impact` | Tout ce qui dépend de la cible, jusqu'à `--depth` niveaux. |
-| `reach` | Ce qui est atteint depuis des points de départ listés dans un fichier (une fonction « à chaque image », un `main`…). |
-| `dead` | Pistes de code mort : rien n'y mène **et** son nom n'est écrit nulle part ailleurs dans le dépôt (chaîne, configuration, doc comprises). À vérifier, jamais à supprimer d'office. |
-| `dupes` | Fonctions au corps identique (5 lignes et plus). |
-| `map` | Carte texte pour un agent : fichiers, définitions avec leur ligne et la première ligne de leur commentaire ; au-delà du budget, les plus appelées d'abord, puis les dossiers. `--scope` pour une zone. |
-| `report` | Une page Markdown : langages, blocs, liens entre blocs, fonctions-pivots, cycles entre dossiers, appels entre langages, qualité de lecture. |
-| `html` | Une page autonome (aucune ressource extérieure) : les blocs en cercles, leurs liens, un clic pour le détail. |
+| `index` | Reads the repository (`.gitignore` honoured, `--exclude` on top); generated and minified files are listed, not read. |
+| `callers`, `callees` | Incoming or outgoing calls of a name, of `path:name` or of a file, with each link's confidence. |
+| `impact` | Everything that depends on the target, up to `--depth` levels. |
+| `reach` | What is reached from entry points listed in a file (a per-frame function, a `main`...). |
+| `dead` | Dead-code leads: nothing links to it **and** its name is written nowhere else in the repository (strings, config and docs included). Names built at run time (`"stage_$x"`, `x_##f`) are left out. Leads to check, never a list to delete. |
+| `dupes` | Copies: identical functions, functions identical but for names and values, and families of near copies (about 80 % of their code in common, MinHash). |
+| `map` | Text map for an agent: files, definitions with their line and the first line of their comment; over budget, the most called first, then folders. `--scope` for one area. |
+| `report` | One Markdown page: languages, blocks, links between blocks, pivot functions, folder cycles, cross-language calls, how well the code was read. |
+| `html` | One self-contained page (no outside resource): blocks as circles, their links, a click for details. |
 
-## Comment c'est fait
+## How it works
 
-carto ne compile rien et ne connaît pas les types : il relie un appel à une définition **par son nom**, et dit
-à quel point il en est sûr :
+carto compiles nothing and does not know types: it links a call to a definition **by its name**, and says how
+sure it is:
 
-- `file`, `dir` : définie dans le même fichier, dans le même dossier ;
-- `type` : appel qualifié (`Foo::new`, `Self::f`, `A::run`) vers la méthode de ce type ;
-- `unique` : la seule définition de ce nom dans le langage ;
-- `ffi` : appel entre langages **déclaré** (bloc `extern "C"` en Rust, fonction Rust `extern "C"`/`#[no_mangle]`) ;
-- `ambiguous` : plusieurs candidats (6 au plus), affichés seulement avec `--loose`.
+- `file`, `dir`: defined in the same file, in the same folder;
+- `type`: a qualified call (`Foo::new`, `Self::f`, `self.f()`, `this.f()`) to that type's method;
+- `unique`: the only definition of that name in the language;
+- `ffi`: a **declared** cross-language call (`extern "C"` block in Rust, Rust `extern "C"`/`#[no_mangle]` function);
+- `ambiguous`: several candidates (6 at most), shown only with `--loose`.
 
-Pour que le graphe reste lisible, il écarte ce qui ne dit presque rien :
-- les noms de la bibliothèque standard (`unwrap`, `push_back`, `append`…), reliés seulement dans leur fichier ;
-- un appel par valeur (`x.f()`) qui a plusieurs candidats ;
-- un appel vers une autre crate Rust que le fichier n'importe pas ;
-- un appel du code de production vers les tests.
+A function passed as a value (a thread entry, a callback, a handler table: `CreateThread(.., worker, ..)`,
+`.map(double)`, `{ "read", on_read }`) is linked too, as a `callback`, unless the file also declares that name
+as a variable or a parameter.
 
-Ses limites, à garder en tête :
-- les macros C/C++ mal comprises par la grammaire font perdre des liens ; le rapport liste ces fichiers ;
-- les pointeurs de fonction et les appels dynamiques restent invisibles ;
-- un appel fait par nom dans une chaîne n'est pas relié, mais il protège la fonction de `dead`.
+To keep the graph readable, it leaves out what says almost nothing:
+- standard-library names (`unwrap`, `push_back`, `append`...), linked only within their own file;
+- a call through a value (`x.f()`) that has several candidates;
+- a call to another Rust crate that the file does not name (crate names come from each `Cargo.toml`);
+- a call from production code into tests.
 
-Langages lus : C, C++, Rust, Go, Python, JavaScript, TypeScript/TSX, Java, C#, Bash. Ajouter un langage revient
-à ajouter sa grammaire et sa requête dans `src/lang.rs`.
+Its limits:
+- C/C++ macros the grammar misreads lose links; the report lists those files;
+- function pointers stored in a variable and dynamic calls stay invisible;
+- a call made by name in a string is not linked, but it keeps the function out of `dead`;
+- `dupes` compares whole functions: a fragment copied inside a longer function is not found.
 
-## Avec Claude Code
+Languages read: C, C++, Rust, Go, Python, JavaScript, TypeScript/TSX, Java, C#, Bash. Adding a language means
+adding its grammar and query in `src/lang.rs`.
 
-Le dossier [`skill/`](skill/SKILL.md) contient un skill qui dit à l'agent quand et comment s'en servir : carte
-texte collée en tête des prompts d'agents, `impact` avant une modification, `dead` comme liste de pistes.
+## With Claude Code
 
-## Licence
+The [`skill/`](skill/SKILL.md) folder holds a skill that tells the agent when and how to use carto: text map at
+the top of agent prompts, `impact` before a change, `dead` and `dupes` as leads.
+
+## License
 
 [MIT](LICENSE).

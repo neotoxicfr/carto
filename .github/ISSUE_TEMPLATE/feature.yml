@@ -1,16 +1,16 @@
-name: Idée
-description: Un langage, une commande, une sortie de plus
+name: Idea
+description: A language, a command, another output
 labels: [enhancement]
 body:
   - type: textarea
     id: need
     attributes:
-      label: Le besoin
-      description: Ce que tu cherches à savoir ou à faire, sur quel genre de dépôt.
+      label: The need
+      description: What you want to know or do, on what kind of repository.
     validations:
       required: true
   - type: textarea
     id: idea
     attributes:
-      label: L'idée
-      description: À quoi ressemblerait la commande ou la sortie.
+      label: The idea
+      description: What the command or the output would look like.

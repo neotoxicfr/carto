@@ -1,55 +1,57 @@
 ---
 name: carto
-description: Carte d'un dépôt de code (C, C++, Rust, Go, Python, JS/TS, Java, C#, Bash) par l'outil carto, hors ligne et sans IA — qui appelle quoi, impact d'un changement, blocs, code mort probable, carte texte à coller en tête d'un prompt d'agent. À utiliser avant d'explorer un dépôt inconnu ou gros, avant de modifier une fonction appelée ailleurs, pour préparer des agents, ou pour « où est utilisé X », « qu'est-ce que ça casse », « code mort », « carte du code ».
+description: Map of a code repository (C, C++, Rust, Go, Python, JS/TS, Java, C#, Bash) with the carto tool, offline and without AI — who calls what, impact of a change, blocks, probable dead code, copies, a text map to paste at the top of an agent prompt. Use before exploring an unknown or large repository, before changing a function called elsewhere, to brief agents, or for "where is X used", "what does this break", "dead code", "duplicated code", "code map".
 ---
 
 # carto
 
-Un exécutable (`carto`, dans le PATH) qui lit un dépôt avec tree-sitter et range définitions et appels dans
-`.carto/graph.db` (à ignorer par git). Rapide : quelques secondes pour un million de lignes, puis seuls les
-fichiers modifiés sont relus. Toutes les commandes prennent `-C <racine>` (défaut : dossier courant).
+An executable (`carto`, on the PATH) that reads a repository with tree-sitter and stores definitions and calls in
+`.carto/graph.db` (to be ignored by git). Fast: a few seconds for a million lines, then only changed files are
+read again. Every command takes `-C <root>` (default: the current folder).
 
-## Quand s'en servir
+## When to use it
 
-- **Dépôt inconnu ou gros** : `carto index` puis `carto map` (ou `carto report`) avant d'ouvrir des fichiers.
-  La carte remplace la lecture à l'aveugle ; ensuite lire seulement les fichiers qu'elle désigne.
-- **Avant de modifier une fonction** : `carto callers <nom>` et `carto impact <nom ou fichier>`, pour savoir
-  quoi relire et quoi tester.
-- **Agents** : la sortie de `carto map --budget N` se colle VERBATIM en tête de chaque prompt d'agent (même
-  préfixe pour tous, donc en cache) ; `--scope <dossier>` pour une carte par mission.
-- **Ménage** : `carto dead` et `carto dupes` donnent des pistes, jamais une liste à supprimer.
+- **Unknown or large repository**: `carto index`, then `carto map` (or `carto report`) before opening files.
+  The map replaces blind reading; then read only the files it points to.
+- **Before changing a function**: `carto callers <name>` and `carto impact <name or file>`, to know what to
+  re-read and what to test.
+- **Agents**: paste the output of `carto map --budget N` VERBATIM at the top of every agent prompt (same prefix
+  for all, so it is cached); `--scope <folder>` for one map per mission.
+- **Clean-up**: `carto dead` and `carto dupes` give leads, never a list to delete.
 
-## Les commandes
+## Commands
 
 ```sh
-carto index [--exclude third_party/ ...]   # à relancer après des modifications (incrémental)
-carto map [--budget 60] [--scope src/x/] [--tests]   # carte texte, budget en Ko (60 Ko ≈ 15 à 20 k jetons)
-carto callers <cible> [--loose]            # cible : nom, chemin:nom, ou fichier
-carto callees <cible> [--loose]
-carto impact <cible> [--depth 3] [--loose]
-carto reach <fichier-de-points-de-départ> [--depth 12] [--list]
-carto dead                                 # pistes de code mort
-carto dupes                                # fonctions au corps identique
-carto report                               # une page Markdown : blocs, pivots, cycles entre dossiers
-carto html [--out fichier]                 # page visuelle autonome (.carto/map.html)
+carto index [--exclude third_party/ ...]   # run again after changes (incremental)
+carto map [--budget 60] [--scope src/x/] [--tests]   # text map, budget in KB (60 KB ≈ 15 to 20k tokens)
+carto callers <target> [--loose]           # target: name, path:name, or a file
+carto callees <target> [--loose]
+carto impact <target> [--depth 3] [--loose]
+carto reach <entry-points-file> [--depth 12] [--list] [--loose]
+carto dead                                 # dead-code leads
+carto dupes                                # identical, renamed and near-copy functions
+carto report                               # one Markdown page: blocks, pivots, folder cycles
+carto html [--out file]                    # self-contained visual page (.carto/map.html)
 ```
 
-`reach` prend un fichier texte, une cible par ligne (les fonctions appelées par l'extérieur : `main`, boucle
-de jeu, gestionnaires de routes…), et dit tout ce qui en est atteint.
+`reach` takes a text file, one target per line (functions called from outside: `main`, a game loop, route
+handlers...), and lists everything reached from them.
 
-## Lire les résultats
+## Reading the results
 
-Les liens sont faits **par nom**, sans compilation : chacun porte sa confiance.
-- `file`, `dir`, `type`, `unique`, `ffi` : sûrs en pratique, affichés par défaut.
-- `ambiguous` : plusieurs définitions possibles ; seulement avec `--loose`, à vérifier dans le code.
+Links are made **by name**, without compiling; each carries a confidence.
+- `file`, `dir`, `type`, `unique`, `ffi`: sure in practice, shown by default. A function passed as a value
+  (thread entry, callback, handler table) is linked as a `callback`.
+- `ambiguous`: several possible definitions; only with `--loose`, check them in the code.
 
-Ce que carto ne voit pas :
-- pointeurs de fonction, appels dynamiques, réflexion ;
-- appels à travers des macros C/C++ que la grammaire comprend mal (le rapport liste les fichiers mal lus) ;
-- les noms de la bibliothèque standard (`push`, `append`…), reliés seulement dans leur propre fichier.
+What carto does not see:
+- function pointers kept in variables, dynamic calls, reflection;
+- calls through C/C++ macros the grammar misreads (the report lists the badly read files);
+- standard-library names (`push`, `append`...), linked only within their own file;
+- a copied fragment inside a longer function (`dupes` compares whole functions).
 
-Donc :
-- une absence d'appelant n'est pas une preuve ; avant d'affirmer « inutilisé », chercher le nom avec grep ;
-- `dead` a déjà écarté les noms écrits ailleurs dans le dépôt (chaînes, configuration, doc), mais une piste
-  reste à vérifier ;
-- annoncer un résultat comme « d'après la carte » quand il n'a pas été vérifié dans le code.
+So:
+- no caller is not proof; before saying "unused", search the name with grep;
+- `dead` already drops names written elsewhere in the repository (strings, config, docs) and names built at
+  run time, but a lead still has to be checked;
+- say "according to the map" for any result not checked in the code.

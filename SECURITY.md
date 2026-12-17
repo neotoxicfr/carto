@@ -1,11 +1,11 @@
-# Sécurité
+# Security
 
-carto lit des dépôts de code, parfois écrits par d'autres. Ce qui compte comme faille :
+carto reads code repositories, sometimes written by others. What counts as a vulnerability:
 
-- une lecture ou une écriture hors du dépôt analysé et de son dossier `.carto/` ;
-- un plantage, une consommation de mémoire ou de temps démesurée provoqués par un fichier piégé ;
-- une page `carto html` qui exécute du contenu venu du dépôt, ou charge une ressource extérieure.
+- reading or writing outside the analysed repository and its `.carto/` folder;
+- a crash, or runaway memory or time, caused by a crafted file;
+- a `carto html` page that runs content from the repository, or loads an outside resource.
 
-Ne l'ouvre pas en issue publique : passe par un
-[signalement privé](https://github.com/neotoxicfr/carto/security/advisories/new), avec de quoi le reproduire.
-Seule la dernière version reçoit des correctifs.
+Do not open a public issue: use a
+[private report](https://github.com/neotoxicfr/carto/security/advisories/new), with what it takes to reproduce it.
+Only the latest release gets fixes.

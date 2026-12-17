@@ -1,21 +1,22 @@
-# Contribuer
+# Contributing
 
-Merci ! Les issues et les pull requests sont les bienvenues, en français ou en anglais.
+Thanks! Issues and pull requests are welcome.
 
-## Avant d'ouvrir une PR
+## Before opening a pull request
 
-- Lance `./scripts/ci.sh` : format, clippy, tests (`cargo nextest`), `cargo deny`, `cargo machete`.
-  La CI GitHub lance le même script.
-- Un changement de résolution des liens (`src/resolve.rs`) ou de lecture (`src/scan.rs`, `src/lang.rs`) vient avec
-  un test qui l'épingle : un petit bout de code dans `src/scan.rs` ou un cas dans `tests/fixtures/`.
-- Dis sur quel dépôt réel tu l'as essayé et ce que ça change (liens, pistes de `dead`), chiffres à l'appui.
+- Run `./scripts/ci.sh`: format, clippy, tests (`cargo nextest`), `cargo deny`, `cargo machete`. The GitHub CI
+  runs the same script.
+- A change to link resolution (`src/resolve.rs`) or to reading (`src/scan.rs`, `src/lang.rs`) comes with a test
+  that pins it: a few lines of code in `src/scan.rs` or a case in `tests/fixtures/`.
+- Say which real repository you tried it on and what it changes (links, `dead` leads, copies), with numbers.
+- A change to what is stored or how links are made bumps `VERSION` in `src/db.rs`, so older maps are read again.
 
-## Ajouter un langage
+## Adding a language
 
-1. La grammaire tree-sitter en dépendance (`Cargo.toml`).
-2. Dans `src/lang.rs` : l'extension, la grammaire, la requête (son `tags.scm` s'il en a un, complété si besoin).
-3. Un test dans `src/scan.rs` : définitions et appels attendus sur quelques lignes.
+1. The tree-sitter grammar as a dependency (`Cargo.toml`).
+2. In `src/lang.rs`: the extension, the grammar, the query (its `tags.scm` if it has one, completed as needed).
+3. A test in `src/scan.rs`: the definitions and calls expected from a few lines.
 
 ## Style
 
-`cargo fmt` ; commits en anglais au format conventional commits, avec un corps qui explique le scénario.
+`cargo fmt`; commits in English, conventional commits, with a body that explains the scenario.

@@ -6,6 +6,7 @@ mod db;
 mod html;
 mod index;
 mod lang;
+mod macros;
 mod map;
 mod query;
 mod report;
@@ -228,7 +229,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Index { exclude } => {
             let t = std::time::Instant::now();
             let exclude: Vec<String> = cfg.exclude.iter().cloned().chain(exclude).collect();
-            let s = index::run(&root, &exclude)?;
+            let s = index::run(&root, &exclude, &cfg.macros)?;
             println!(
                 "{} files ({} read, {} removed), {} definitions, {} links in {:.1} s",
                 s.files,

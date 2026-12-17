@@ -295,3 +295,25 @@ fn outline_json_and_since() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("git diff nope failed"));
 }
+
+#[test]
+fn c_macros_are_read_as_blank() {
+    let root = fixture("macros", "blank");
+    let out = carto(&root, &["index"]);
+    let report = carto(&root, &["report"]);
+    assert!(
+        !report.contains("lib.c ("),
+        "lib.c read without errors: {report}"
+    );
+    // definitions keep their lines; calls through them are linked
+    let callers = carto(&root, &["callers", "entry"]);
+    assert_eq!(callers, "lib.c:9  worker  (file)\n", "{out}");
+    assert_eq!(
+        carto(&root, &["callers", "worker"]),
+        "lib.c:15  after  (file)\n"
+    );
+    assert_eq!(
+        carto(&root, &["callers", "helper"]),
+        "lib.c:5  entry  (file)\n"
+    );
+}

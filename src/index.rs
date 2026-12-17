@@ -94,7 +94,7 @@ fn crate_of(root: &Path, path: &str, seen: &mut HashMap<String, Option<String>>)
     None
 }
 
-pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
+pub fn run(root: &Path, exclude: &[String], macros: &[String]) -> anyhow::Result<Stats> {
     let mut db = crate::db::open(root)?;
     let known: HashMap<String, String> = db
         .prepare("select path, hash from files")?
@@ -107,11 +107,25 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
         .filter(|p| !present.contains(p.as_str()))
         .collect();
 
+    // C and C++: the macros to blank, from every file's `#define` lines; a new set reads them all again
+    let c_like = |l: &Lang| matches!(l, Lang::C | Lang::Cpp);
+    let defines: Vec<Vec<u8>> = files
+        .par_iter()
+        .filter(|(_, l)| c_like(l))
+        .filter_map(|(path, _)| std::fs::read(root.join(path)).ok())
+        .collect();
+    let blank = crate::macros::Blank::new(defines.iter().map(Vec::as_slice), macros);
+    drop(defines);
     let jobs: Vec<Job> = files
         .par_iter()
         .filter_map(|(path, lang)| {
             let src = std::fs::read(root.join(path)).ok()?;
-            let hash = blake3::hash(&src).to_hex().to_string();
+            let mut h = blake3::Hasher::new();
+            h.update(&src);
+            if c_like(lang) {
+                h.update(blank.fingerprint.as_bytes());
+            }
+            let hash = h.finalize().to_hex().to_string();
             (known.get(path) != Some(&hash)).then(|| Job {
                 path: path.clone(),
                 lang: *lang,
@@ -124,18 +138,21 @@ pub fn run(root: &Path, exclude: &[String]) -> anyhow::Result<Stats> {
         .iter()
         .map(|&l| Ok((l, l.query()?)))
         .collect::<anyhow::Result<_>>()?;
-    let parsed: Vec<(Job, Option<&str>, Parsed)> =
-        jobs.into_par_iter()
-            .map_init(Parser::new, |parser, job| {
-                let skip = scan::skip_reason(&job.src);
-                let p = match skip {
-                    Some(_) => Parsed::default(),
-                    None => scan::parse(job.lang, &job.src, parser, &queries[&job.lang])
-                        .unwrap_or_default(),
-                };
-                (job, skip, p)
-            })
-            .collect();
+    let parsed: Vec<(Job, Option<&str>, Parsed)> = jobs
+        .into_par_iter()
+        .map_init(Parser::new, |parser, job| {
+            let skip = scan::skip_reason(&job.src);
+            let p = match skip {
+                Some(_) => Parsed::default(),
+                None => {
+                    let blanked = c_like(&job.lang).then(|| blank.apply(&job.src)).flatten();
+                    let src = blanked.as_deref().unwrap_or(&job.src);
+                    scan::parse(job.lang, src, parser, &queries[&job.lang]).unwrap_or_default()
+                }
+            };
+            (job, skip, p)
+        })
+        .collect();
 
     let mut crates = HashMap::new();
     let tx = db.transaction()?;
